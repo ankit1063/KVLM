@@ -3,6 +3,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
     MatMul,
+    /// Matrix products on the GPU's matrix units, and the step that prepares their input.
+    MatMulUnits,
+    Tiles,
     Embed,
     Norm,
     Capture,
@@ -20,7 +23,12 @@ pub enum Kernel {
 
 /// Assemble a kernel: constants, shared declarations, then the body with `//#if` resolved.
 pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
-    let mut out = String::new();
+    // Directives have to come before everything else.
+    let mut out = String::from(match kernel {
+        Kernel::MatMulUnits => "enable f16;\nenable wgpu_cooperative_matrix;\n",
+        Kernel::Tiles => "enable f16;\n",
+        _ => "",
+    });
     for (k, v) in defs {
         // Names ending in _F hold f32 bits; the suffix is dropped in WGSL.
         match k.strip_suffix("_F") {
@@ -32,6 +40,8 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
     const KV: &str = include_str!("wgsl/kv.wgsl");
     let parts: &[&str] = match kernel {
         Kernel::MatMul => &[include_str!("wgsl/matmul.wgsl")],
+        Kernel::MatMulUnits => &[include_str!("wgsl/matmul_units.wgsl")],
+        Kernel::Tiles => &[include_str!("wgsl/tiles.wgsl")],
         Kernel::Embed => &[include_str!("wgsl/embed.wgsl")],
         Kernel::Norm => &[QUANT, include_str!("wgsl/norm.wgsl")],
         Kernel::Capture => &[QUANT, include_str!("wgsl/capture.wgsl")],

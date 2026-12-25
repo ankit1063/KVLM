@@ -63,6 +63,8 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
     pub timestamps: bool,
+    /// Whether prompts can be read on the GPU's matrix units (tensor cores).
+    pub matrix_units: bool,
     pipelines: Mutex<HashMap<String, Arc<wgpu::ComputePipeline>>>,
     memory: Mutex<MemoryUse>,
 }
@@ -97,6 +99,20 @@ pub fn list_devices() -> Vec<DeviceInfo> {
         .collect()
 }
 
+/// matmul_units.wgsl multiplies 16x16 half-float tiles in subgroups of exactly 32 lanes.
+/// `KVLM_MATRIX_UNITS=0` switches it off, to compare.
+fn has_matrix_units(adapter: &wgpu::Adapter) -> bool {
+    use wgpu::CooperativeScalarType::F16;
+    let info = adapter.get_info();
+    let tiles = adapter.cooperative_matrix_properties();
+    std::env::var("KVLM_MATRIX_UNITS").as_deref() != Ok("0")
+        && (info.subgroup_min_size, info.subgroup_max_size) == (32, 32)
+        && adapter.limits().max_compute_workgroup_storage_size >= 32768
+        && tiles.iter().any(|m| {
+            (m.m_size, m.n_size, m.k_size) == (16, 16, 16) && (m.ab_type, m.cr_type) == (F16, F16)
+        })
+}
+
 impl Gpu {
     pub fn new(index: Option<usize>) -> Result<Arc<Self>> {
         let adapter = adapters()
@@ -112,11 +128,21 @@ impl Gpu {
             "{} is too limited for KVLM's compute kernels",
             info.name
         );
+        let units = wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+        let matrix_units = has_matrix_units(&adapter) && have.contains(units);
+        let wanted_units = if matrix_units { units } else { wgpu::Features::empty() };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kvlm"),
-            required_features: have & wanted,
+            required_features: (have & wanted) | wanted_units,
             required_limits: limits,
             memory_hints: wgpu::MemoryHints::Performance,
+            // SAFETY: the only experimental feature asked for is cooperative matrices. Their one
+            // kernel stays inside its buffers and calls them from uniform control flow.
+            experimental_features: if matrix_units {
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
+            },
             ..Default::default()
         }))
         .with_context(|| format!("cannot open {}", info.name))?;
@@ -125,6 +151,7 @@ impl Gpu {
             queue,
             info,
             timestamps: have.contains(wanted),
+            matrix_units,
             pipelines: Mutex::default(),
             memory: Mutex::default(),
         }))

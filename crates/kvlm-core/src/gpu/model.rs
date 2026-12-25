@@ -103,16 +103,18 @@ struct Shape {
     tile: u32,
     shared: u32,
     stage: Stage,
+    /// Runs first, with one workgroup per token and so many per row of values.
+    before: Option<(Stage, u32)>,
 }
 
 fn single(stage: Stage) -> Vec<Shape> {
-    vec![Shape { max_batch: u32::MAX, tile: 1, shared: 1, stage }]
+    vec![Shape { max_batch: u32::MAX, tile: 1, shared: 1, stage, before: None }]
 }
 
 struct Op {
     label: &'static str,
     dims: Dims,
-    /// Matrix products come in three shapes, chosen by batch size.
+    /// Matrix products come in several shapes, chosen by batch size.
     shapes: Vec<Shape>,
     /// Set for attention only, which then has no `shapes`.
     scan: Option<Scan>,
@@ -176,6 +178,9 @@ impl Op {
             Dims::Fixed(n) => (n, 1),
             Dims::Reach(n) => (reach.div_ceil(n), 1),
         };
+        if let Some((stage, n)) = &v.before {
+            run(stage, [t, *n, 1]);
+        }
         run(&v.stage, [x, y, 1]);
     }
 }
@@ -205,6 +210,8 @@ struct Scratch {
     /// Quantised input of the next matrix product, and its block scales.
     xq: Buf,
     xs: Buf,
+    /// The same input as half-float tiles, for the matrix units.
+    tiles: Buf,
     q: Buf,
     logits: Buf,
     best: Buf,
@@ -400,6 +407,7 @@ impl GpuModel {
         let (b, h) = (MAX_BATCH as u64, cfg.hidden as u64);
         let y_width = (cfg.ffn * 2).max(cfg.hidden * 3) as u64;
         let x_blocks = (cfg.ffn / 32).next_multiple_of(64) as u64;
+        let most_blocks = x_blocks.max(draft.as_ref().map_or(0, |d| d.fc.blocks as u64));
         let rows = draft.as_ref().map_or(1, |d| d.cfg.block) as u64;
         // Batched products round the row count up to a whole tile.
         let rows = rows.next_multiple_of(TILE as u64);
@@ -417,6 +425,7 @@ impl GpuModel {
             y: sc("product", b * y_width * 4),
             xq: sc("activations", b * x_blocks * 32),
             xs: sc("activation scales", b * x_blocks * 4),
+            tiles: sc("activation tiles", if gpu.matrix_units { b * most_blocks * 64 } else { 0 }),
             q: sc("queries", b * h * 4),
             logits: sc("logits", rows * vocab * 4),
             best: sc("group maxima", rows * vocab / 32 * 8),
@@ -577,17 +586,32 @@ impl GpuModel {
         let make = |max_batch, tile, shared, parts| {
             let defs =
                 [("TT", tile), ("GROUPS", shared), ("PARTS", parts), ("BITS", m.bits), ("HEAD", head.is_some() as u32)];
-            Shape { max_batch, tile, shared, stage: self.stage(Kernel::MatMul, &defs, &params, &bufs) }
+            Shape { max_batch, tile, shared, stage: self.stage(Kernel::MatMul, &defs, &params, &bufs), before: None }
         };
         // Matrices with few rows need their columns split further to fill the GPU.
         let parts = if n >= 256 { 2 } else { 8 };
         // The first two shapes share `parts`, because it fixes the summation order and with it
         // the exact bits of the result: speculative and plain decoding must agree.
-        let shapes = vec![
-            make(1, 1, 1, parts),
-            make(TILE, TILE, if n >= 256 { 4 } else { 2 }, parts),
-            make(u32::MAX, TILE, 4, 2),
-        ];
+        let mut shapes = vec![make(1, 1, 1, parts), make(TILE, TILE, if n >= 256 { 4 } else { 2 }, parts)];
+        if self.gpu.matrix_units && m.bits == 4 && head.is_none() {
+            shapes.extend([(64, 4), (u32::MAX, 8)].map(|(max_batch, tiles)| {
+                let blocks = ("BLOCKS", m.blocks);
+                let before = [(1, x.0), (2, x.1), (3, &self.s.tiles)];
+                let bufs = [(1, &m.codes), (2, &m.scales), (3, &self.s.tiles), (5, y)];
+                Shape {
+                    max_batch,
+                    tile: tiles * 16,
+                    shared: 1,
+                    before: Some((
+                        self.stage(Kernel::Tiles, &[blocks], &[x_stride, 0, 0, 0], &before),
+                        m.blocks.div_ceil(64),
+                    )),
+                    stage: self.stage(Kernel::MatMulUnits, &[("TILES", tiles), ("PARTS", 2), blocks], &params, &bufs),
+                }
+            }));
+        } else {
+            shapes.push(make(u32::MAX, TILE, 4, 2));
+        }
         Op { label, dims: Dims::Groups(n), shapes, scan: None }
     }
 

@@ -10,6 +10,7 @@ Ollama models are made with:
 
 Greedy decoding. Every prompt runs several times; the run with the median time counts.
 Speeds are total tokens over total seconds across all prompts, as each engine reports them.
+"steady" is the median run's speed as a share of the best run's, for the prompt where that is lowest.
 """
 
 import argparse, json, os, subprocess, urllib.request
@@ -48,9 +49,10 @@ def ollama(config, file, runs, most):
     rows = []
     for i, prompt in enumerate(p for p in file.read_text(encoding="utf8").splitlines() if p.strip()):
         for run in range(runs):
-            ask(f"Reset {run}.", 1) if run else None  # so that the prompt is not served from its cache
             r = ask(prompt)
-            rows.append((i, r["prompt_eval_count"], r["prompt_eval_duration"] / 1e9, r["eval_count"], r["eval_duration"] / 1e9))
+            # Ollama serves a repeated prompt from its cache, so only the first run counts for reading.
+            read = rows[-1][2] if run else r["prompt_eval_duration"] / 1e9
+            rows.append((i, r["prompt_eval_count"], read, r["eval_count"], r["eval_duration"] / 1e9))
     return rows
 
 
@@ -75,9 +77,10 @@ if __name__ == "__main__":
     for c in a.configs:
         rows = (kvlm if c.startswith("kvlm") else ollama)(c, a.file, a.runs, a.max)
         each = [speed([r for r in rows if r[0] == i], 3, 4) for i in sorted({r[0] for r in rows})]
-        results[c] = dict(decode=speed(rows, 3, 4), prompt=speed(rows, 1, 2), each=each, rows=rows)
+        steady = min(min(x) / sorted(x)[len(x) // 2] for i in {r[0] for r in rows} for x in [[r[4] for r in rows if r[0] == i]])
+        results[c] = dict(steady=steady, decode=speed(rows, 3, 4), prompt=speed(rows, 1, 2), each=each, rows=rows)
         print(f"{c:16} writing {results[c]['decode']:6.1f} tok/s   prompt {results[c]['prompt']:7.0f} tok/s   "
-              + " ".join(f"{x:.0f}" for x in each), flush=True)
+              f"steady {steady:4.0%}   " + " ".join(f"{x:.0f}" for x in each), flush=True)
     if a.json:
         old = json.loads(a.json.read_text()) if a.json.exists() else {}
         a.json.write_text(json.dumps(old | results))
