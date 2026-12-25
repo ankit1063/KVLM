@@ -1,0 +1,517 @@
+//! Text generation: prompt processing, decoding and DFlash 2 speculation.
+
+use crate::config::ModelConfig;
+use crate::gguf::Gguf;
+use crate::gpu::{Gpu, GpuModel, KvPrecision, MAX_BATCH, MemoryUse, OUT_RING, Pass, StateHead};
+use crate::sampler::{Sampler, SamplingParams};
+use crate::tokenizer::Tokenizer;
+use anyhow::{Result, ensure};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Instant};
+
+/// Decode steps queued on the GPU before the first result is read back.
+const IN_FLIGHT: usize = 3;
+/// Rolling caches keep enough history to step back this far without a checkpoint.
+const MAX_REWIND: usize = 240;
+
+#[derive(Clone, Debug, Default)]
+pub struct EngineOptions {
+    pub model: PathBuf,
+    /// DFlash 2 drafter. Without it the engine decodes one token at a time.
+    pub draft: Option<PathBuf>,
+    /// Index from [`crate::gpu::list_devices`]; `None` picks the fastest GPU.
+    pub device: Option<usize>,
+    pub kv: KvPrecision,
+}
+
+/// When to use the drafter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Speculation {
+    Off,
+    /// Always draft.
+    Always,
+    /// Draft while it pays, fall back to plain decoding on text the drafter cannot predict.
+    #[default]
+    Adaptive,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GenParams {
+    pub max_tokens: usize,
+    pub sampling: SamplingParams,
+    pub speculation: Speculation,
+    /// Keep going after the end-of-turn token. For benchmarks.
+    pub ignore_eos: bool,
+}
+
+impl Default for GenParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 4096,
+            sampling: SamplingParams::default(),
+            speculation: Speculation::default(),
+            ignore_eos: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StopReason {
+    #[default]
+    EndOfTurn,
+    MaxTokens,
+    ContextFull,
+    Cancelled,
+}
+
+/// Measurements of one generation, updated live.
+#[derive(Clone, Debug, Default)]
+pub struct GenStats {
+    pub prompt_tokens: usize,
+    /// Prompt tokens found in the cache from an earlier turn.
+    pub cached_tokens: usize,
+    pub prompt_seconds: f64,
+    pub generated: usize,
+    /// Time from the first generated token to the latest one.
+    pub decode_seconds: f64,
+    /// Draft-and-verify rounds, and the drafted tokens that were kept.
+    pub rounds: usize,
+    pub accepted: usize,
+    /// `histogram[n]` counts the rounds that gained `n` tokens.
+    pub histogram: Vec<usize>,
+    pub plain_steps: usize,
+    pub stop: StopReason,
+    pub context_used: usize,
+    pub memory: MemoryUse,
+}
+
+impl GenStats {
+    pub fn prompt_speed(&self) -> f64 {
+        (self.prompt_tokens - self.cached_tokens) as f64 / self.prompt_seconds.max(1e-9)
+    }
+    /// Tokens per second after the first token.
+    pub fn decode_speed(&self) -> f64 {
+        self.generated.saturating_sub(1) as f64 / self.decode_seconds.max(1e-9)
+    }
+    /// Tokens gained per draft-and-verify round, the corrected token included.
+    pub fn tokens_per_round(&self) -> f64 {
+        if self.rounds == 0 { 0.0 } else { 1.0 + self.accepted as f64 / self.rounds as f64 }
+    }
+}
+
+/// Progress reported while generating.
+pub enum Event<'a> {
+    Prompt { done: usize, total: usize },
+    Tokens { ids: &'a [u32], stats: &'a GenStats },
+}
+
+pub struct Engine {
+    pub tokenizer: Tokenizer,
+    model: GpuModel,
+    /// Tokens whose cache entries are valid, and the furthest position ever written.
+    cached: Vec<u32>,
+    written: usize,
+    /// Prefix length covered by the saved rolling state.
+    checkpoint: usize,
+    readbacks: Vec<wgpu::Buffer>,
+    /// Observed seconds per plain step and per speculative round.
+    cost_plain: f64,
+    cost_round: f64,
+}
+
+impl Engine {
+    pub fn load(opt: &EngineOptions, progress: impl FnMut(f32)) -> Result<Self> {
+        let g = Gguf::open(&opt.model)?;
+        let d = opt.draft.as_ref().map(Gguf::open).transpose()?;
+        let tokenizer = Tokenizer::from_gguf(&g)?;
+        let gpu = Gpu::new(opt.device)?;
+        let model = GpuModel::load(gpu, &g, d.as_ref(), opt.kv, progress)?;
+        model.gpu.wait()?;
+        Ok(Self {
+            tokenizer,
+            model,
+            cached: vec![],
+            written: 0,
+            checkpoint: 0,
+            readbacks: vec![],
+            cost_plain: 0.0,
+            cost_round: 0.0,
+        })
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        &self.model.cfg
+    }
+    pub fn gpu(&self) -> &Arc<Gpu> {
+        &self.model.gpu
+    }
+    pub fn model(&mut self) -> &mut GpuModel {
+        &mut self.model
+    }
+    pub fn has_draft(&self) -> bool {
+        self.model.has_draft()
+    }
+    pub fn kv_precision(&self) -> KvPrecision {
+        self.model.kv_precision()
+    }
+    pub fn context_capacity(&self) -> usize {
+        self.model.capacity()
+    }
+
+    /// Forget all cached text.
+    pub fn reset(&mut self) {
+        self.cached.clear();
+        self.written = 0;
+        self.checkpoint = 0;
+    }
+
+    fn submit(&self, pass: Pass) {
+        let mut enc = self.model.gpu.device.create_command_encoder(&Default::default());
+        self.model.record(&mut enc, pass);
+        self.model.gpu.queue.submit([enc.finish()]);
+    }
+
+    /// How much of `prompt` can be reused, restoring the checkpoint if that helps.
+    fn reuse_prefix(&mut self, prompt: &[u32]) -> usize {
+        // The last prompt token always runs again: its logits are needed.
+        let common = self.cached.iter().zip(&prompt[..prompt.len() - 1]).take_while(|(a, b)| a == b).count();
+        if self.written.saturating_sub(common) <= MAX_REWIND {
+            return common;
+        }
+        if self.checkpoint > 0 && self.checkpoint <= common {
+            self.model.restore_checkpoint();
+            self.written = self.checkpoint;
+            return self.checkpoint;
+        }
+        0
+    }
+
+    /// Generate a reply to `prompt`. `on_event` returns `false` to cancel.
+    pub fn generate(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        mut on_event: impl FnMut(Event) -> bool,
+    ) -> Result<GenStats> {
+        ensure!(!prompt.is_empty(), "the prompt is empty");
+        ensure!(prompt.iter().all(|&t| (t as usize) < self.model.cfg.vocab), "token id outside the vocabulary");
+        let start = Instant::now();
+        let mut stats = GenStats { prompt_tokens: prompt.len(), ..Default::default() };
+        self.model.reserve(prompt.len() + self.model.block())?;
+
+        let mut seen = vec![0u32; self.model.cfg.vocab.div_ceil(32)];
+        let penalty = params.sampling.repeat_penalty;
+        if penalty != 1.0 {
+            prompt.iter().for_each(|&t| seen[t as usize / 32] |= 1 << (t % 32));
+        }
+        self.model.write_seen(&seen);
+
+        // --- prompt ---------------------------------------------------------------------
+        let mut done = self.reuse_prefix(prompt);
+        stats.cached_tokens = done;
+        self.cached.truncate(done);
+        while done < prompt.len() {
+            let batch = &prompt[done..(done + MAX_BATCH).min(prompt.len())];
+            let last = done + batch.len() == prompt.len();
+            self.model.write_state(
+                StateHead { past: done as u32, n: batch.len() as u32, penalty, ..Default::default() },
+                batch,
+            );
+            self.submit(Pass::Prompt { n: batch.len(), sample: last });
+            done += batch.len();
+            self.cached.extend_from_slice(batch);
+            self.written = done;
+            if !on_event(Event::Prompt { done, total: prompt.len() }) {
+                stats.stop = StopReason::Cancelled;
+                stats.prompt_seconds = start.elapsed().as_secs_f64();
+                return Ok(stats);
+            }
+        }
+        let mut sampler = Sampler::new(params.sampling);
+        let first = sampler.pick(&mut self.model.read_candidates(1)?.swap_remove(0), &[]);
+        stats.prompt_seconds = start.elapsed().as_secs_f64();
+        // Rolling caches past this point get overwritten by the reply; the next turn, whose
+        // prompt drops the reasoning, resumes from here.
+        self.model.save_checkpoint();
+        self.checkpoint = prompt.len();
+
+        // --- decode ---------------------------------------------------------------------
+        let mut run = Run { params, stats, on_event: &mut on_event, eos: self.tokenizer.eos, t0: Instant::now() };
+        if run.push(self, &[first]) {
+            if params.sampling.is_pure_greedy() {
+                self.decode_greedy(first, &mut run)?;
+            } else {
+                self.decode_sampled(first, &mut run, &mut sampler, &mut seen)?;
+            }
+        }
+        // `cached` ends with the last token, which was emitted but never fed to the model.
+        self.cached.pop();
+        self.model.gpu.wait()?;
+        Ok(run.stats)
+    }
+
+    /// Greedy decoding with several steps queued ahead. The GPU accepts tokens by itself.
+    fn decode_greedy(&mut self, first: u32, run: &mut Run) -> Result<()> {
+        self.model.write_state(
+            StateHead { past: self.cached.len() as u32 - 1, n: 1, penalty: 1.0, ..Default::default() },
+            &[first],
+        );
+        let mut policy = Policy::new(run.params.speculation, self);
+        let mut queue: VecDeque<(wgpu::Buffer, Pass)> = VecDeque::new();
+        let (mut read_len, mut read_cycles) = (0u32, 0u32);
+        let mut mark = Instant::now();
+        loop {
+            while queue.len() < IN_FLIGHT {
+                let pass = if policy.draft() { Pass::Speculate } else { Pass::Decode };
+                // Worst case: everything queued is accepted in full.
+                let ahead = (queue.len() + 2) * self.model.block();
+                if self.model.reserve(self.cached.len() + ahead).is_err() {
+                    break;
+                }
+                let rb = self.queue_step(pass);
+                queue.push_back((rb, pass));
+            }
+            let Some((rb, pass)) = queue.pop_front() else {
+                run.stats.stop = StopReason::ContextFull;
+                return Ok(());
+            };
+            let (head, out, steps) = self.finish_step(&rb)?;
+            self.readbacks.push(rb);
+            let ids: Vec<u32> = (read_len..head.out_len).map(|i| out[i as usize % OUT_RING]).collect();
+            debug_assert_eq!(head.cycles, read_cycles + 1);
+            let gained = steps[read_cycles as usize % OUT_RING] as usize;
+            (read_len, read_cycles) = (head.out_len, head.cycles);
+            self.written = self.written.max(head.past as usize + self.model.block());
+
+            policy.observe(pass, gained, mark.elapsed().as_secs_f64());
+            mark = Instant::now();
+            run.count(pass, gained);
+            if !run.push(self, &ids) {
+                // Steps still in flight only touch positions past the end of the reply.
+                self.written += queue.len() * self.model.block();
+                for (rb, _) in queue {
+                    self.finish_step(&rb)?;
+                    self.readbacks.push(rb);
+                }
+                policy.store(self);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Submit one step plus a copy of its results.
+    fn queue_step(&mut self, pass: Pass) -> wgpu::Buffer {
+        let gpu = &self.model.gpu;
+        let ring = OUT_RING as u64 * 4;
+        let rb = self.readbacks.pop().unwrap_or_else(|| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("step results"),
+                size: 32 + 2 * ring,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        self.model.record(&mut enc, pass);
+        enc.copy_buffer_to_buffer(self.model.state().raw(), 0, &rb, 0, 32);
+        enc.copy_buffer_to_buffer(self.model.out().raw(), 0, &rb, 32, ring);
+        enc.copy_buffer_to_buffer(self.model.steps().raw(), 0, &rb, 32 + ring, ring);
+        // Map as part of the submission, so waiting for one step does not wait for the rest.
+        enc.map_buffer_on_submit(&rb, wgpu::MapMode::Read, .., |_| {});
+        gpu.queue.submit([enc.finish()]);
+        rb
+    }
+
+    fn finish_step(&self, rb: &wgpu::Buffer) -> Result<(StateHead, Vec<u32>, Vec<u32>)> {
+        // Steps finish in order: poll until this buffer is mapped.
+        let view = loop {
+            if let Ok(v) = rb.get_mapped_range(..) {
+                break v;
+            }
+            self.model.gpu.device.poll(wgpu::PollType::Poll)?;
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        };
+        let words: &[u32] = bytemuck::cast_slice(&view);
+        let head = *bytemuck::from_bytes(bytemuck::cast_slice(&words[..8]));
+        let out = words[8..8 + OUT_RING].to_vec();
+        let steps = words[8 + OUT_RING..].to_vec();
+        drop(view);
+        rb.unmap();
+        Ok((head, out, steps))
+    }
+
+    /// Decoding with sampling or a repetition penalty: the CPU picks each token.
+    ///
+    /// Every position is sampled from the target's own distribution and a drafted token only
+    /// survives if it equals that sample, so speculation does not change what is generated.
+    fn decode_sampled(&mut self, first: u32, run: &mut Run, sampler: &mut Sampler, seen: &mut [u32]) -> Result<()> {
+        let penalty = run.params.sampling.repeat_penalty;
+        let mut policy = Policy::new(run.params.speculation, self);
+        let mut next = first;
+        let mut mark = Instant::now();
+        loop {
+            if self.model.reserve(self.cached.len() + 2 * self.model.block()).is_err() {
+                run.stats.stop = StopReason::ContextFull;
+                return Ok(());
+            }
+            let past = self.cached.len() - 1;
+            if penalty != 1.0 {
+                seen[next as usize / 32] |= 1 << (next % 32);
+                self.model.write_seen(seen);
+            }
+            self.model.write_state(StateHead { past: past as u32, n: 1, penalty, ..Default::default() }, &[next]);
+            let drafting = policy.draft();
+            let (pass, rows) =
+                if drafting { (Pass::SpeculateSample, self.model.block()) } else { (Pass::DecodeSample, 1) };
+            self.submit(pass);
+            let (tokens, cands) = self.model.read_step(rows)?;
+            self.written = self.written.max(past + rows);
+
+            let mut ids = Vec::with_capacity(rows);
+            for (i, mut c) in cands.into_iter().enumerate() {
+                let id = sampler.pick(&mut c, &ids);
+                ids.push(id);
+                if penalty != 1.0 {
+                    seen[id as usize / 32] |= 1 << (id % 32);
+                }
+                // Row i assumed drafted token i + 1 came next; stop at the first miss.
+                if i + 1 < rows && tokens[i + 1] != id {
+                    break;
+                }
+            }
+            policy.observe(pass, ids.len(), mark.elapsed().as_secs_f64());
+            mark = Instant::now();
+            run.count(pass, ids.len());
+            next = *ids.last().unwrap();
+            if !run.push(self, &ids) {
+                policy.store(self);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Bookkeeping of one `generate` call.
+struct Run<'a> {
+    params: &'a GenParams,
+    stats: GenStats,
+    on_event: &'a mut dyn FnMut(Event) -> bool,
+    eos: u32,
+    t0: Instant,
+}
+
+impl Run<'_> {
+    fn count(&mut self, pass: Pass, gained: usize) {
+        let s = &mut self.stats;
+        if matches!(pass, Pass::Speculate | Pass::SpeculateSample) {
+            s.rounds += 1;
+            s.accepted += gained - 1;
+            if s.histogram.len() <= gained {
+                s.histogram.resize(gained + 1, 0);
+            }
+            s.histogram[gained] += 1;
+        } else {
+            s.plain_steps += 1;
+        }
+    }
+
+    /// Commit new tokens and report them. Returns `false` when generation should end.
+    fn push(&mut self, engine: &mut Engine, ids: &[u32]) -> bool {
+        let room = self.params.max_tokens - self.stats.generated;
+        let mut take = ids.len().min(room);
+        let mut stop = (take == room).then_some(StopReason::MaxTokens);
+        if !self.params.ignore_eos
+            && let Some(p) = ids[..take].iter().position(|&t| t == self.eos)
+        {
+            (take, stop) = (p + 1, Some(StopReason::EndOfTurn));
+        }
+        engine.cached.extend_from_slice(&ids[..take]);
+        self.stats.generated += take;
+        self.stats.decode_seconds = self.t0.elapsed().as_secs_f64();
+        self.stats.context_used = engine.cached.len();
+        self.stats.memory = engine.model.gpu.memory();
+        let go_on = (self.on_event)(Event::Tokens { ids: &ids[..take], stats: &self.stats });
+        self.stats.stop = stop.unwrap_or(if go_on { self.stats.stop } else { StopReason::Cancelled });
+        stop.is_none() && go_on
+    }
+}
+
+/// Decides, step by step, whether drafting pays.
+///
+/// A round costs more than a plain step but can gain several tokens. The policy compares the
+/// measured tokens per second of both. When drafting loses, it decodes plainly for a while,
+/// then tries again, waiting longer after every failed attempt.
+struct Policy {
+    mode: Speculation,
+    cost_plain: f64,
+    cost_round: f64,
+    /// Moving average of tokens gained per round.
+    gain: f64,
+    plain_left: usize,
+    backoff: usize,
+    /// Rounds since drafting was (re)started.
+    rounds: usize,
+    last: Option<Pass>,
+}
+
+impl Policy {
+    fn new(mode: Speculation, e: &Engine) -> Self {
+        let mode = if e.has_draft() { mode } else { Speculation::Off };
+        Self {
+            mode,
+            cost_plain: e.cost_plain,
+            cost_round: e.cost_round,
+            gain: 4.0,
+            plain_left: 0,
+            backoff: 16,
+            rounds: 0,
+            last: None,
+        }
+    }
+
+    fn draft(&mut self) -> bool {
+        match self.mode {
+            Speculation::Off => false,
+            Speculation::Always => true,
+            Speculation::Adaptive => {
+                if self.plain_left > 0 {
+                    self.plain_left -= 1;
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    fn observe(&mut self, pass: Pass, gained: usize, seconds: f64) {
+        let ema = |old: &mut f64, new: f64, k: f64| *old = if *old == 0.0 { new } else { *old + k * (new - *old) };
+        let round = matches!(pass, Pass::Speculate | Pass::SpeculateSample);
+        // With queued steps, the time between two results only means something when both
+        // steps were of the same kind.
+        if self.last.replace(pass) == Some(pass) {
+            ema(if round { &mut self.cost_round } else { &mut self.cost_plain }, seconds, 0.1);
+        }
+        if !round {
+            return;
+        }
+        self.rounds += 1;
+        ema(&mut self.gain, gained as f64, 0.15);
+        if self.mode != Speculation::Adaptive || self.rounds < 8 || self.cost_round == 0.0 {
+            return;
+        }
+        // Until a plain step has been timed, assume a round costs twice as much.
+        let plain = if self.cost_plain > 0.0 { self.cost_plain } else { self.cost_round / 2.0 };
+        if self.gain / self.cost_round < 1.0 / plain {
+            self.plain_left = self.backoff;
+            self.backoff = (self.backoff * 2).min(256);
+            self.rounds = 0;
+            self.gain = 4.0;
+        } else if self.rounds > 32 {
+            self.backoff = 16;
+        }
+    }
+
+    fn store(&self, e: &mut Engine) {
+        e.cost_plain = self.cost_plain;
+        e.cost_round = self.cost_round;
+    }
+}

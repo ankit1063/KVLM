@@ -1,0 +1,17 @@
+[package]
+name = "kvlm-core"
+description = "KVLM inference engine: GGUF loading, tokenizer, wgpu kernels, KV cache and speculative decoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1.25", features = ["derive"] }
+fancy-regex = "0.22"
+half = "2.7"
+memmap2 = "0.9"
+pollster = "0.4"
+rayon = "1"
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"] }
