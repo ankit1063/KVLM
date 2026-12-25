@@ -30,6 +30,12 @@ const CONV_SLOTS: usize = MAX_BATCH + 32;
 const CONTEXT_LIMIT: usize = 1280 * 256 - 256 * 256;
 /// Room for the sizes of all dispatches of the drafter.
 const MAX_DRAFT_STEPS: usize = 128;
+/// The longest context whose decoded keys and values are kept as tiles while a prompt is read
+/// on the matrix units. Longer ones are read by attention.wgsl.
+const TILED_CONTEXT: usize = 32768;
+/// Tokens (in tiles of 16) and subgroups per workgroup of attention_units.wgsl.
+const ATTENTION_TILES: u32 = 2;
+const ATTENTION_PARTS: u32 = 2;
 /// The shortest repeat worth copying from.
 const SHORTEST_COPY: u32 = 8;
 
@@ -130,13 +136,26 @@ struct Scan {
     many: Stage,
     combine_split: Stage,
     combine_whole: Stage,
+    /// Replaces `many` on the matrix units: decode the cache, sort the queries, scan.
+    units: Option<[Stage; 3]>,
     heads: u32,
+    kv_heads: u32,
     window: u32,
     slots: u32,
 }
 
 impl Scan {
     fn steps(&self, t: u32, reach: u32, mut run: impl FnMut(&Stage, [u32; 3])) {
+        if let Some([cache, queries, scan]) = &self.units
+            && t > TILE
+            && reach <= TILED_CONTEXT as u32
+        {
+            let seen = reach.min(self.window.saturating_add(MAX_BATCH as u32 + 16));
+            run(cache, [seen.div_ceil(8), self.kv_heads, 1]);
+            run(queries, [t, self.heads.div_ceil(8), 1]);
+            run(scan, [t.div_ceil(ATTENTION_TILES * 16), self.heads, 1]);
+            return run(&self.combine_whole, [t, self.heads, 1]);
+        }
         let (scan, combine, n) = if t > TILE {
             (&self.many, &self.combine_whole, 1)
         } else {
@@ -230,6 +249,10 @@ struct Scratch {
     cand: Buf,
     /// Partial sums of split attention scans.
     parts: Buf,
+    /// Queries, keys and values as half-float tiles, for the matrix units.
+    query_tiles: Buf,
+    key_tiles: Buf,
+    value_tiles: Buf,
     rope: Buf,
 }
 
@@ -291,6 +314,9 @@ struct Cache {
 struct Graph {
     /// Target layers, embeddings included.
     target: Vec<Op>,
+    /// How much of `target` a prompt batch needs when nothing is predicted from it: up to the last
+    /// write to a cache.
+    lasting: usize,
     /// Indices in `target` before which a layer input is captured for the drafter.
     captures: Vec<(usize, Op)>,
     /// Final norm, head and acceptance for one output row, and for a whole drafted block.
@@ -439,6 +465,9 @@ impl GpuModel {
             sizes: sc("drafter sizes", MAX_DRAFT_STEPS as u64 * 12),
             cand: sc("candidates", rows * TOP_K as u64 * 8),
             parts: sc("attention parts", (MAX_PARTS * TILE * 66 * 16) as u64 * most_heads),
+            query_tiles: sc("query tiles", if gpu.matrix_units { b * h * 2 } else { 0 }),
+            key_tiles: sc("key tiles", 0),
+            value_tiles: sc("value tiles", 0),
             rope: gpu.upload(MemKind::Scratch, "rotary table", bytemuck::cast_slice(&rope)),
         };
         let mut m = Self {
@@ -537,6 +566,13 @@ impl GpuModel {
                 (0..d.cfg.layers).map(|i| grow(old.get(i), d.cfg.attn.kv_heads)).collect();
         }
         gpu.queue.submit([enc.finish()]);
+        if gpu.matrix_units {
+            // Whole rounds of the scan read past the last position.
+            let tiled = cap.max(SLIDING_SLOTS).min(TILED_CONTEXT) + 16 * (ATTENTION_PARTS as usize + 1);
+            let bytes = (tiled * kvh * 128 * 2) as u64;
+            self.s.key_tiles = gpu.storage(MemKind::Scratch, "key tiles", bytes);
+            self.s.value_tiles = gpu.storage(MemKind::Scratch, "value tiles", bytes);
+        }
         self.capacity = cap;
         self.build();
         Ok(())
@@ -700,6 +736,26 @@ impl GpuModel {
                 &bufs,
             )
         };
+        let units = (self.gpu.matrix_units && block == 0).then(|| {
+            let params = [heads, kv_heads, c.slots as u32, window, 0, 0, 0, 0];
+            let kv = ("KV_BITS", self.kv.bits());
+            let tiles = [(5, &s.query_tiles), (6, &s.key_tiles), (7, &s.value_tiles)];
+            [
+                self.stage(
+                    Kernel::AttentionTiles,
+                    &[kv, ("QUERIES", 0)],
+                    &params,
+                    &[(2, &c.k), (3, &c.v), (4, &s.state), tiles[1], tiles[2]],
+                ),
+                self.stage(Kernel::AttentionTiles, &[kv, ("QUERIES", 1)], &params, &[(1, &s.q), tiles[0]]),
+                self.stage(
+                    Kernel::AttentionUnits,
+                    &[("TILES", ATTENTION_TILES), ("PARTS", ATTENTION_PARTS)],
+                    &params,
+                    &[(4, &s.state), tiles[0], tiles[1], tiles[2], (8, &s.parts)],
+                ),
+            ]
+        });
         Op {
             label: "attention",
             dims: Dims::TokensBy(heads),
@@ -710,7 +766,9 @@ impl GpuModel {
                 many: stage(false, false, TILE),
                 combine_split: stage(true, true, 1),
                 combine_whole: stage(true, false, 1),
+                units,
                 heads,
+                kv_heads,
                 window,
                 slots: c.slots as u32,
             }),
@@ -746,22 +804,26 @@ impl GpuModel {
             let y_stride = l.input.groups * 32;
             g.target.push(self.matmul("in proj", &l.input, all(&l.input), x, hb, &s.y, None));
             match &self.caches[il] {
-                Err(ring) => g.target.push(Op {
-                    label: "conv",
-                    dims: Dims::TokensBy(1),
-                    scan: None,
-                    shapes: single(self.stage(
-                        Kernel::Conv,
-                        &[("TAPS", c.conv_kernel as u32)],
-                        &[hidden, y_stride, hb, CONV_SLOTS as u32],
-                        &[(1, &s.y), (2, &s.xq), (3, &s.xs), (4, ring), (5, &l.extra), (6, &s.state)],
-                    )),
-                }),
+                Err(ring) => {
+                    g.target.push(Op {
+                        label: "conv",
+                        dims: Dims::TokensBy(1),
+                        scan: None,
+                        shapes: single(self.stage(
+                            Kernel::Conv,
+                            &[("TAPS", c.conv_kernel as u32)],
+                            &[hidden, y_stride, hb, CONV_SLOTS as u32],
+                            &[(1, &s.y), (2, &s.xq), (3, &s.xs), (4, ring), (5, &l.extra), (6, &s.state)],
+                        )),
+                    });
+                    g.lasting = g.target.len();
+                }
                 Ok(cache) => {
                     let (h, kvh) = (c.attn.heads as u32, c.attn.kv_heads as u32);
                     let full = l.kind == LayerKind::Full;
                     let window = if full { u32::MAX } else { c.sliding_window as u32 };
                     g.target.push(self.heads(cache, &l.extra, h, kvh, y_stride, !full as u32, c.norm_eps));
+                    g.lasting = g.target.len();
                     let gate = Some((y_stride, (h + 2 * kvh) * 128));
                     g.target.push(self.attention(cache, h, kvh, window, gate, 0));
                 }
@@ -940,9 +1002,9 @@ impl GpuModel {
         let g = &self.graph;
         let block = self.block() as u32;
         let mut seq: Vec<(&Op, u32)> = Vec::with_capacity(400);
-        fn target<'a>(g: &'a Graph, seq: &mut Vec<(&'a Op, u32)>, t: u32) {
+        fn target<'a>(g: &'a Graph, seq: &mut Vec<(&'a Op, u32)>, t: u32, len: usize) {
             let mut caps = g.captures.iter().peekable();
-            for (i, op) in g.target.iter().enumerate() {
+            for (i, op) in g.target[..len].iter().enumerate() {
                 while let Some((_, c)) = caps.next_if(|(at, _)| *at == i) {
                     seq.push((c, t));
                 }
@@ -955,7 +1017,7 @@ impl GpuModel {
         match what {
             Pass::Prompt { n, sample } => {
                 let n = n as u32;
-                target(g, &mut seq, n);
+                target(g, &mut seq, n, if sample { g.target.len() } else { g.lasting });
                 if sample {
                     add(&mut seq, &g.head_one, 1);
                 }
@@ -966,7 +1028,7 @@ impl GpuModel {
                 }
             }
             Pass::Decode | Pass::DecodeSample => {
-                target(g, &mut seq, 1);
+                target(g, &mut seq, 1, g.target.len());
                 add(&mut seq, &g.head_one, 1);
                 add(&mut seq, &g.inject, 1);
                 add(&mut seq, if what == Pass::Decode { &g.accept_one } else { &g.sample_topk }, 1);
@@ -976,7 +1038,7 @@ impl GpuModel {
                 if !self.copying {
                     add(&mut seq, &g.draft, block);
                 }
-                target(g, &mut seq, block);
+                target(g, &mut seq, block, g.target.len());
                 add(&mut seq, &g.head_block, block);
                 add(&mut seq, &g.inject, block);
                 add(&mut seq, if what == Pass::Speculate { &g.accept_block } else { &g.sample_topk }, block);

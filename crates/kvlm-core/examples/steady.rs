@@ -1,5 +1,6 @@
 //! Developer tool: does the same step always take the same time?
-//! `steady model.gguf [seconds] [context length]`
+//! `steady model.gguf [seconds] [context length] [idle] [batch]`
+//! `idle` seconds pass after the first step.
 //!
 //! Repeats one prompt batch and splits its time into work on the GPU and everything else. Then it
 //! compares every kernel in the slowest steps with the same kernel in a normal step.
@@ -10,15 +11,20 @@ fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let seconds: f64 = a.get(1).map_or(20.0, |s| s.parse().unwrap());
     let past: usize = a.get(2).map_or(2048, |s| s.parse().unwrap());
+    let batch: usize = a.get(4).map_or(256, |s| s.parse().unwrap());
     let g = Gguf::open(&a[0])?;
     let mut m = GpuModel::load(Gpu::new(None)?, &g, None, KvPrecision::Q8, |_| {})?;
     m.reserve(past + 256)?;
-    let pass = Pass::Prompt { n: 256, sample: false };
+    let pass = Pass::Prompt { n: batch, sample: false };
     let mut all = vec![];
     let start = Instant::now();
     let began = std::time::SystemTime::now();
+    let idle: f64 = a.get(3).map_or(0.0, |s| s.parse().unwrap());
     while start.elapsed().as_secs_f64() < seconds {
-        m.write_state(StateHead { past: past as u32, n: 256, penalty: 1.0, ..Default::default() }, &[5; 256]);
+        if all.len() == 1 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(idle));
+        }
+        m.write_state(StateHead { past: past as u32, n: batch as u32, penalty: 1.0, ..Default::default() }, &vec![5; batch]);
         let t = Instant::now();
         let kernels = m.profile(pass)?;
         let wall = t.elapsed().as_secs_f64() * 1e3;
@@ -31,10 +37,10 @@ fn main() -> anyhow::Result<()> {
     println!("{} steps: GPU time {:.1} ms at best, {normal:.1} median, {:.1} at worst", all.len(), order[0], order[order.len() - 1]);
     // Every change between normal and slow, so that the pattern over time is visible.
     let mut last = 0;
-    for (at, gpu, wall, _) in &all {
+    for (i, (at, gpu, wall, _)) in all.iter().enumerate() {
         let level = (gpu / order[0]).round() as i32;
         if level != last {
-            println!("{} {at:7.2} s  {gpu:7.1} ms on the GPU, {wall:7.1} in all, {level}x", clock(began, *at));
+            println!("{} {at:7.2} s, step {i:5}  {gpu:7.1} ms on the GPU, {wall:7.1} in all, {level}x", clock(began, *at));
             last = level;
         }
     }

@@ -205,12 +205,17 @@ impl Gpu {
         let source = shader::source(kernel, defs);
         // SAFETY: every index in the kernels is derived from sizes fixed at graph build time and
         // all loops are finite, so the robustness checks (which cost speed) are not needed.
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = unsafe {
             self.device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor { label: Some(&key), source: wgpu::ShaderSource::Wgsl(source.into()) },
                 wgpu::ShaderRuntimeChecks::unchecked(),
             )
         };
+        if pollster::block_on(scope.pop()).is_some() {
+            let why = pollster::block_on(module.get_compilation_info());
+            panic!("kernel {key} does not compile: {:#?}", why.messages);
+        }
         let p = Arc::new(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(&key),
             layout: None,

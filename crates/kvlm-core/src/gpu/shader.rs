@@ -13,6 +13,9 @@ pub enum Kernel {
     Conv,
     Heads,
     Attention,
+    /// Attention for long batches on the matrix units, and its preparation.
+    AttentionTiles,
+    AttentionUnits,
     Accept,
     DynConv,
     TopK,
@@ -25,8 +28,8 @@ pub enum Kernel {
 pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
     // Directives have to come before everything else.
     let mut out = String::from(match kernel {
-        Kernel::MatMulUnits => "enable f16;\nenable wgpu_cooperative_matrix;\n",
-        Kernel::Tiles => "enable f16;\n",
+        Kernel::MatMulUnits | Kernel::AttentionUnits => "enable f16;\nenable wgpu_cooperative_matrix;\n",
+        Kernel::Tiles | Kernel::AttentionTiles => "enable f16;\n",
         _ => "",
     });
     for (k, v) in defs {
@@ -38,6 +41,7 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
     }
     const QUANT: &str = include_str!("wgsl/quant.wgsl");
     const KV: &str = include_str!("wgsl/kv.wgsl");
+    const KV_READ: &str = include_str!("wgsl/kv_read.wgsl");
     let parts: &[&str] = match kernel {
         Kernel::MatMul => &[include_str!("wgsl/matmul.wgsl")],
         Kernel::MatMulUnits => &[include_str!("wgsl/matmul_units.wgsl")],
@@ -48,7 +52,9 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
         Kernel::SwiGlu => &[QUANT, include_str!("wgsl/swiglu.wgsl")],
         Kernel::Conv => &[QUANT, include_str!("wgsl/conv.wgsl")],
         Kernel::Heads => &[KV, include_str!("wgsl/heads.wgsl")],
-        Kernel::Attention => &[KV, include_str!("wgsl/attention.wgsl")],
+        Kernel::Attention => &[KV, KV_READ, include_str!("wgsl/attention.wgsl")],
+        Kernel::AttentionTiles => &[KV, KV_READ, include_str!("wgsl/attention_tiles.wgsl")],
+        Kernel::AttentionUnits => &[include_str!("wgsl/attention_units.wgsl")],
         Kernel::Accept => &[include_str!("wgsl/accept.wgsl")],
         Kernel::DynConv => &[QUANT, include_str!("wgsl/dynconv.wgsl")],
         Kernel::TopK => &[include_str!("wgsl/topk.wgsl")],
