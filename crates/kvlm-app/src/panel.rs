@@ -65,7 +65,11 @@ fn rounds(s: &App, t: &Theme) -> El {
         row().gap(6.0).items_center().child(col().size(8.0, 8.0).fill(c)).child(text(label).font(LABEL).color(k.c.text_muted))
     };
     let caption = if s.stats.rounds > 0 {
-        format!("{:.1} tokens per round on average", s.stats.tokens_per_round())
+        let copied = match s.stats.copied {
+            0 => String::new(),
+            n => format!(". {n} of {} drafts were copied from earlier text", s.stats.rounds),
+        };
+        format!("{:.1} tokens per round on average{copied}", s.stats.tokens_per_round())
     } else if s.drafter {
         "A small model drafts 15 tokens at a time. The large model checks them all in one pass and keeps the ones it agrees with.".into()
     } else {

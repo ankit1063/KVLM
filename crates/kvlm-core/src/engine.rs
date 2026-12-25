@@ -39,6 +39,8 @@ pub struct GenParams {
     pub max_tokens: usize,
     pub sampling: SamplingParams,
     pub speculation: Speculation,
+    /// Copy drafts from earlier text when the reply repeats it.
+    pub copy_drafts: bool,
     /// Keep going after the end-of-turn token. For benchmarks.
     pub ignore_eos: bool,
 }
@@ -49,6 +51,7 @@ impl Default for GenParams {
             max_tokens: 4096,
             sampling: SamplingParams::default(),
             speculation: Speculation::default(),
+            copy_drafts: true,
             ignore_eos: false,
         }
     }
@@ -76,6 +79,8 @@ pub struct GenStats {
     /// Draft-and-verify rounds, and the drafted tokens that were kept.
     pub rounds: usize,
     pub accepted: usize,
+    /// Rounds whose draft was copied from earlier text.
+    pub copied: usize,
     /// `histogram[n]` counts the rounds that gained `n` tokens.
     pub histogram: Vec<usize>,
     pub plain_steps: usize,
@@ -195,6 +200,7 @@ impl Engine {
         ensure!(!prompt.is_empty(), "the prompt is empty");
         ensure!(prompt.iter().all(|&t| (t as usize) < self.model.cfg.vocab), "token id outside the vocabulary");
         let start = Instant::now();
+        self.model.copying = params.copy_drafts;
         let mut stats = GenStats { prompt_tokens: prompt.len(), ..Default::default() };
         self.model.reserve(prompt.len() + self.model.block())?;
 
@@ -278,7 +284,9 @@ impl Engine {
             self.readbacks.push(rb);
             let ids: Vec<u32> = (read_len..head.out_len).map(|i| out[i as usize % OUT_RING]).collect();
             debug_assert_eq!(head.cycles, read_cycles + 1);
-            let gained = steps[read_cycles as usize % OUT_RING] as usize;
+            let step = steps[read_cycles as usize % OUT_RING] as usize;
+            let gained = step % 256;
+            run.stats.copied += step / 256;
             (read_len, read_cycles) = (head.out_len, head.cycles);
             self.written = self.written.max(head.past as usize + self.model.block());
 
@@ -347,6 +355,7 @@ impl Engine {
         let penalty = run.params.sampling.repeat_penalty;
         let mut policy = Policy::new(run.params.speculation, self);
         let mut next = first;
+        let mut copy_failed = 0;
         let mut mark = Instant::now();
         loop {
             if self.model.reserve(self.cached.len() + 2 * self.model.block()).is_err() {
@@ -358,12 +367,12 @@ impl Engine {
                 seen[next as usize / 32] |= 1 << (next % 32);
                 self.model.write_seen(seen);
             }
-            self.model.write_state(StateHead { past: past as u32, n: 1, penalty, ..Default::default() }, &[next]);
+            self.model.write_state(StateHead { past: past as u32, n: 1, penalty, copy_failed, ..Default::default() }, &[next]);
             let drafting = policy.draft();
             let (pass, rows) =
                 if drafting { (Pass::SpeculateSample, self.model.block()) } else { (Pass::DecodeSample, 1) };
             self.submit(pass);
-            let (tokens, cands) = self.model.read_step(rows)?;
+            let (head, tokens, cands) = self.model.read_step(rows)?;
             self.written = self.written.max(past + rows);
 
             let mut ids = Vec::with_capacity(rows);
@@ -378,6 +387,11 @@ impl Engine {
                     break;
                 }
             }
+            if drafting && head.copied == 1 {
+                run.stats.copied += 1;
+                copy_failed = (ids.len() <= 5) as u32;
+            }
+            self.model.write_history(past + 1, &ids);
             policy.observe(pass, ids.len(), mark.elapsed().as_secs_f64());
             mark = Instant::now();
             run.count(pass, ids.len());

@@ -10,7 +10,7 @@ repository.workspace = true
 anyhow = "1"
 bytemuck = { version = "1.25", features = ["derive"] }
 fancy-regex = "0.22"
-half = "2.7"
+half = { version = "2.7", features = ["bytemuck"] }
 memmap2 = "0.9"
 pollster = "0.4"
 rayon = "1"

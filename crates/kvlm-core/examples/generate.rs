@@ -20,6 +20,7 @@ fn main() -> anyhow::Result<()> {
         speculation: match arg(3) { "off" => Speculation::Off, "always" => Speculation::Always, _ => Speculation::Adaptive },
         sampling: if arg(6) == "sample" { SamplingParams::default() } else { SamplingParams::greedy() },
         ignore_eos: false,
+        copy_drafts: true,
     };
     let mut all = vec![];
     let stats = e.generate(&prompt, &params, |ev| {

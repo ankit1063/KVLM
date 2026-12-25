@@ -7,7 +7,8 @@ struct Params { rows: u32, groups: u32, pad0: u32, pad1: u32 }
 @group(0) @binding(1) var<storage, read_write> best: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read_write> st: State;
 @group(0) @binding(3) var<storage, read_write> out: array<u32>; // ring of accepted tokens
-@group(0) @binding(4) var<storage, read_write> steps: array<u32>; // tokens gained per cycle
+@group(0) @binding(4) var<storage, read_write> steps: array<u32>; // tokens gained per cycle, + 256 for a copied draft
+@group(0) @binding(5) var<storage, read_write> history: array<u32>; // the token at every position
 
 var<workgroup> lane: array<vec2<f32>, 256>;
 var<workgroup> pick: array<u32, 32>;
@@ -47,9 +48,15 @@ fn main(@builtin(local_invocation_index) li: u32) {
 //#endif
         for (var i = 0u; i <= kept; i++) {
             out[(st.out_len + i) % OUT_RING] = pick[i];
+            history[st.past + 1u + i] = pick[i];
         }
         st.out_len += kept + 1u;
-        steps[st.cycles % OUT_RING] = kept + 1u;
+//#if ROWS > 1
+        steps[st.cycles % OUT_RING] = kept + 1u + 256u * st.copied;
+        if (st.copied == 1u) { st.copy_failed = u32(kept < 5u); }
+//#else
+        steps[st.cycles % OUT_RING] = 1u;
+//#endif
         st.cycles += 1u;
 //#if ROWS > 1
         st.past += kept + 1u;

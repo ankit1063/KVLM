@@ -15,6 +15,7 @@ pub enum Kernel {
     TopK,
     Select,
     Walk,
+    Copy,
 }
 
 /// Assemble a kernel: constants, shared declarations, then the body with `//#if` resolved.
@@ -43,6 +44,7 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
         Kernel::TopK => &[include_str!("wgsl/topk.wgsl")],
         Kernel::Select => &[include_str!("wgsl/select.wgsl")],
         Kernel::Walk => &[include_str!("wgsl/walk.wgsl")],
+        Kernel::Copy => &[include_str!("wgsl/copy.wgsl")],
     };
     for part in std::iter::once(&include_str!("wgsl/common.wgsl")).chain(parts) {
         preprocess(part, defs, &mut out);

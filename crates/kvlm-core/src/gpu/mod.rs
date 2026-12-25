@@ -70,6 +70,8 @@ pub struct Gpu {
 fn adapters() -> Vec<wgpu::Adapter> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
+        // Checks every indirect dispatch with an extra shader. Ours never exceed the limits.
+        flags: wgpu::InstanceFlags::from_build_config() - wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let mut all = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
@@ -138,7 +140,10 @@ impl Gpu {
         let raw = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC
+                | if kind == MemKind::Scratch { wgpu::BufferUsages::INDIRECT } else { wgpu::BufferUsages::empty() },
             mapped_at_creation: false,
         });
         *self.memory.lock().unwrap().slot(kind) += size;

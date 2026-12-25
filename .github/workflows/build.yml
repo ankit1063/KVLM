@@ -38,6 +38,7 @@ jobs:
             target
           key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --release --locked -p kvlm-core --lib
+      - run: cargo test --release --locked -p kvlm-cli
       - run: cargo build --release --locked -p kvlm-app -p kvlm-cli
       - name: Install Rune's packaging tool
         run: command -v rune || cargo install --git https://github.com/anomalyco/rune --rev "$RUNE_REV" rune-cli --locked
@@ -92,6 +93,12 @@ jobs:
           mv kvlm-cli-macos-arm64 kvlm-cli && chmod +x kvlm-cli
           ./kvlm-cli devices
           ./kvlm-cli download
+      - name: Check a known answer
+        run: |
+          ./kvlm-cli run --greedy --no-think --max 60 "What is the capital of France?" > known.txt
+          cat known.txt
+          grep -q Paris known.txt || { echo "::error title=Wrong answer::$(head -c 600 known.txt | tr '\n' ' ')"; exit 1; }
+          echo "::notice title=Known answer::$(head -c 300 known.txt | tr '\n' ' ')"
       - name: Compare plain and speculative replies
         run: |
           ask() { ./kvlm-cli run --greedy --max 200 --draft "$1" "Write a Python function that checks whether a number is prime."; }

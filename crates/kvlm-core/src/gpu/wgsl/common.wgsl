@@ -20,8 +20,8 @@ struct State {
     out_len: u32,    // tokens written to `out` by the accept kernel
     cycles: u32,     // accept steps run since the last reset
     penalty: f32,    // repetition penalty, 1 = off
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
+    copied: u32,     // 1 if the current draft was copied from earlier text
+    copy_failed: u32, // 1 if the last copied draft was mostly wrong
+    pad: u32,
     tokens: array<u32, 512>,
 }

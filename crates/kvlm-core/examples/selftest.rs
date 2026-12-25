@@ -17,7 +17,7 @@ fn main() -> anyhow::Result<()> {
     };
     let run = |e: &mut Engine, ids: &[u32], speculation, max_tokens| -> anyhow::Result<(Vec<u32>, GenStats)> {
         let mut out = vec![];
-        let p = GenParams { max_tokens, speculation, sampling: SamplingParams::greedy(), ignore_eos: false };
+        let p = GenParams { max_tokens, speculation, sampling: SamplingParams::greedy(), ignore_eos: false, copy_drafts: true };
         let s = e.generate(ids, &p, |ev| { if let Event::Tokens { ids, .. } = ev { out.extend_from_slice(ids) } true })?;
         Ok((out, s))
     };

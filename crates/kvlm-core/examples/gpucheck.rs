@@ -38,8 +38,8 @@ fn main() -> anyhow::Result<()> {
         println!("{id:>7} gpu {logit:>8.4} cpu {:>8.4} {:?}", want[*id as usize], tok.decode(&[*id]));
     }
     m.reserve(past + 256)?;
-    for p in [Pass::Decode, Pass::Speculate, Pass::Prompt { n: 256, sample: false }] {
-        if p == Pass::Speculate && !m.has_draft() { continue; }
+    for p in [Pass::Decode, Pass::Draft, Pass::Speculate, Pass::Prompt { n: 256, sample: false }] {
+        if matches!(p, Pass::Draft | Pass::Speculate) && !m.has_draft() { continue; }
         let n = if let Pass::Prompt { n, .. } = p { n } else { 1 };
         m.write_state(StateHead { past: past as u32, n: n as u32, penalty: 1.0, ..Default::default() }, &vec![5; n]);
         m.profile(p)?;

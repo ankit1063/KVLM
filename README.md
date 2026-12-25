@@ -58,13 +58,25 @@ What to know about these numbers:
 - Drafting helps most where text is predictable. Over the eight short prompts KVLM ranged from 176 to 630 tokens per second, and on one of them, explaining why the sky is blue, Ollama was faster (220 against 176).
 - The sample is small: eight short prompts, run at least twice each, and three long ones, run once each. Treat differences below about 10% as close to a tie.
 - Speeds are totals over all prompts, using each engine's own timing. The laptop was in normal use with a file sync running. In an earlier run of a previous build, with less going on, both engines were faster: 369 against 302 with DFlash 2.
-- This compares KVLM with Ollama only. Other engines were not measured, and neither was any Mac.
+- These runs were made before copied drafts (below) were added. They leave ordinary replies about as fast as before.
+- This compares KVLM with Ollama only. Other engines were not measured.
 
 Run it yourself with [`bench/bench.py`](bench/bench.py), which also explains how to set up the Ollama models.
 
 ## How it works
 
 **Speculative decoding with DFlash 2.** A small drafter proposes 15 tokens at once. The large model checks them in a single pass and keeps the longest prefix it agrees with, plus one token of its own. With greedy decoding the text is exactly the text the large model writes alone. When a passage is hard to draft, KVLM measures that drafting does not pay and switches to plain decoding for a while.
+
+**Drafts copied from earlier text.** When a reply repeats something already in the conversation, the best draft is the text itself. In every round the GPU searches the whole context for an earlier occurrence of the last 8 to 32 tokens. If there is one, KVLM proposes what followed it then and skips the drafter. The large model checks the copy like any other draft. After a copy that turns out mostly wrong, only a match of 32 tokens is trusted until one works out again. The idea comes from [Strata](https://github.com/niko1221/strata); the search on the GPU is our own.
+
+Speed on the RTX 4070 in tokens per second, best of three runs, replies of up to 500 tokens, one prompt per task. The text was identical in all eight.
+
+| Task | DFlash 2 only | With copies | Difference |
+| --- | --- | --- | --- |
+| Rename a field in 3,000 characters of code | 1,399 | 1,778 | +27% |
+| Correct the spelling of a text | 1,063 | 1,310 | +23% |
+| Quote sentences from a text | 938 | 1,094 | +17% |
+| Summarise, JSON, new code, explanation, story | 264 to 679 | 264 to 671 | -2% to 0% |
 
 **A smaller KV cache.** Keys and values are stored in 16, 8 or 4 bits, with one scale per 32 values. The 4-bit format first applies a Walsh-Hadamard rotation, which spreads outliers so that 15 levels lose less. Follow-up messages reuse the cache instead of reading the conversation again.
 
@@ -112,8 +124,11 @@ These networks do not make the language model faster. The Rust version gave the 
 | --- | --- | --- | --- |
 | App opens and answers | Yes | Not tested | Not tested |
 | Engine writes correct text | Yes | Yes | Not yet confirmed |
-| Speculative text equals plain text (greedy) | 18 of 18 replies | 1 of 1 | Not yet confirmed |
-| Speed measured | Yes | 41 tokens per second in one short reply | No |
+| Speculative text equals plain text (greedy) | 18 of 18 replies | 1 of 1 | 1 of 1 |
+| Speed measured | Yes | 41 tokens per second in one short reply | Not on a real Mac |
+| Local server | Yes | Not tested | Not tested |
+
+The Apple silicon column comes from one of GitHub's virtual Macs. Its virtual GPU wrote 27 tokens per second, which says little about a real Mac. Nobody has opened the Mac app yet.
 
 The tokenizer agrees with llama.cpp on 841 of 842 test texts. The one difference is on purpose: a `<think>` typed by the user stays plain text. AMD GPUs have not been tested.
 
@@ -129,7 +144,18 @@ kvlm-cli solve "Solve the Tower of Hanoi with 4 disks"
 kvlm-cli solve maze.txt
 kvlm-cli devices
 kvlm-cli bench bench/prompts.txt
+kvlm-cli serve
 ```
+
+### Use KVLM from other programs
+
+`kvlm-cli serve` offers the chat part of the OpenAI API at `http://127.0.0.1:8017/v1`, model name `lfm3-1.7b`. Any key works. Programs that let you set the address of an OpenAI-compatible server can use it.
+
+```
+curl http://127.0.0.1:8017/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\": [{\"role\": \"user\", \"content\": \"Name three rivers\"}]}"
+```
+
+It supports streaming, `temperature`, `top_p`, `seed`, `max_tokens`, `stop`, and `reasoning_effort: "none"` to answer without thinking first. Reasoning arrives separately as `reasoning_content`. Tool calls, images and enforced JSON are refused with an error, so coding agents that depend on tools will not work. Only programs on your own computer can connect, and web pages from elsewhere are turned away. Replies are written one at a time.
 
 ## Build from source
 
@@ -147,12 +173,12 @@ cargo test --release -p kvlm-core --lib
 | `crates/kvlm-cli` | The command line tool |
 | `bench` | The benchmark script and its prompts |
 
-Two developer tools check the engine against references. `gpucheck` compares the GPU's logits with a plain CPU implementation and times every kernel. `selftest` checks that speculative and plain decoding agree, that follow-up messages reuse the cache correctly, and how much each cache format loses.
+Developer tools check the engine. `gpucheck` compares the GPU's logits with a plain CPU implementation and times every kernel. `lookup` measures what copied drafts gain. `selftest` checks that speculative and plain decoding agree, that follow-up messages reuse the cache correctly, and how much each cache format loses.
 
 ## Limits
 
 - KVLM runs one model, LFM3 1.7B, in one 4-bit format.
-- There is no server or API yet, only the app and the command line.
+- The server is part of the command line tool, not of the app, and cannot call tools.
 - One conversation at a time. Chats are not saved when you close the app.
 
 ## Credits
@@ -161,6 +187,7 @@ Two developer tools check the engine against references. `gpucheck` compares the
 - [samir-vllm](https://github.com/samir-sarwar/samir-vllm) and its video series, for how an inference engine is put together.
 - [LoopedWSP](https://github.com/mbzuai-oryx/LoopedWSP) by Abdelrahman Elsayed, Ahmed Heakl and co-authors ([paper](https://arxiv.org/abs/2612.41432)), for the puzzle networks. Their weights are included unchanged under the MIT License.
 - [neuralsplice](https://github.com/joshuaswarren/neuralsplice), for the idea of measuring whether drafting pays and backing off when it does not.
+- [Strata](https://github.com/niko1221/strata) by Niko1221 and contributors (MIT), for drafting by looking up repeated text, for distrusting copies after a failure, and for the example of serving local programs. No code was copied.
 - [QuaRot](https://arxiv.org/abs/2404.00456), for rotating values before low-bit quantisation.
 - [llama.cpp](https://github.com/ggml-org/llama.cpp), which defines the GGUF format and served as a reference for correct output.
 - [Rune](https://github.com/anomalyco/rune), the UI framework.

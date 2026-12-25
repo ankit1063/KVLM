@@ -26,6 +26,13 @@ const SLIDING_SLOTS: usize = 512;
 /// Slots of the convolution ring: one full batch plus the kernel's history.
 const CONV_SLOTS: usize = MAX_BATCH + 32;
 
+/// Positions the rotary table covers, less one batch.
+const CONTEXT_LIMIT: usize = 1280 * 256 - 256 * 256;
+/// Room for the sizes of all dispatches of the drafter.
+const MAX_DRAFT_STEPS: usize = 128;
+/// The shortest repeat worth copying from.
+const SHORTEST_COPY: u32 = 8;
+
 /// Element format of the attention cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum KvPrecision {
@@ -65,7 +72,9 @@ pub struct StateHead {
     pub out_len: u32,
     pub cycles: u32,
     pub penalty: f32,
-    pub pad: [u32; 3],
+    pub copied: u32,
+    pub copy_failed: u32,
+    pub pad: u32,
 }
 
 /// How many workgroups an op needs for a batch of `t` tokens.
@@ -78,6 +87,8 @@ enum Dims {
     /// `(n, t)`
     ByTokens(u32),
     Fixed(u32),
+    /// One workgroup for every so many positions of the context.
+    Reach(u32),
 }
 
 struct Stage {
@@ -123,15 +134,15 @@ struct Scan {
 }
 
 impl Scan {
-    fn record(&self, pass: &mut wgpu::ComputePass, t: u32, reach: u32) {
+    fn steps(&self, t: u32, reach: u32, mut run: impl FnMut(&Stage, [u32; 3])) {
         let (scan, combine, n) = if t > TILE {
             (&self.many, &self.combine_whole, 1)
         } else {
             let n = parts(reach, self.window, self.slots);
             (if t == 1 { &self.one } else { &self.few }, &self.combine_split, n)
         };
-        scan.dispatch(pass, t.div_ceil(TILE), self.heads, n);
-        combine.dispatch(pass, t, self.heads, 1);
+        run(scan, [t.div_ceil(TILE), self.heads, n]);
+        run(combine, [t, self.heads, 1]);
     }
 }
 
@@ -149,8 +160,13 @@ fn parts(reach: u32, window: u32, slots: u32) -> u32 {
 impl Op {
     /// `reach` is an upper bound for the context length, this batch included.
     fn record(&self, pass: &mut wgpu::ComputePass, t: u32, reach: u32) {
+        self.steps(t, reach, |stage, size| stage.dispatch(pass, size));
+    }
+
+    /// Every dispatch of the op with its size in workgroups.
+    fn steps(&self, t: u32, reach: u32, mut run: impl FnMut(&Stage, [u32; 3])) {
         if let Some(scan) = &self.scan {
-            return scan.record(pass, t, reach);
+            return scan.steps(t, reach, run);
         }
         let v = self.shapes.iter().find(|v| t <= v.max_batch).expect("the last shape takes any batch");
         let (x, y) = match self.dims {
@@ -158,16 +174,24 @@ impl Op {
             Dims::TokensBy(n) => (t, n),
             Dims::ByTokens(n) => (n, t),
             Dims::Fixed(n) => (n, 1),
+            Dims::Reach(n) => (reach.div_ceil(n), 1),
         };
-        v.stage.dispatch(pass, x, y, 1);
+        run(&v.stage, [x, y, 1]);
     }
 }
 
 impl Stage {
-    fn dispatch(&self, pass: &mut wgpu::ComputePass, x: u32, y: u32, z: u32) {
+    fn dispatch(&self, pass: &mut wgpu::ComputePass, [x, y, z]: [u32; 3]) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.dispatch_workgroups(x, y, z);
+    }
+
+    /// Take the size from entry `i` of a buffer.
+    fn dispatch_sized(&self, pass: &mut wgpu::ComputePass, sizes: &Buf, i: usize) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.dispatch_workgroups_indirect(sizes.raw(), i as u64 * 12);
     }
 }
 
@@ -189,6 +213,13 @@ struct Scratch {
     no_seen: Buf,
     out: Buf,
     steps: Buf,
+    /// The token at every position of the context.
+    history: Buf,
+    /// Best match of the copy search, the sizes of the drafter's dispatches when it runs, and
+    /// the sizes for this step.
+    found: Buf,
+    plan: Buf,
+    sizes: Buf,
     cand: Buf,
     /// Partial sums of split attention scans.
     parts: Buf,
@@ -263,6 +294,8 @@ struct Graph {
     sample_topk: Vec<Op>,
     inject: Vec<Op>,
     draft: Vec<Op>,
+    /// Look for a draft to copy, then size the drafter's dispatches.
+    copy: Vec<Op>,
 }
 
 pub struct GpuModel {
@@ -283,6 +316,10 @@ pub struct GpuModel {
     graph: Graph,
     checkpoint: Vec<(Buf, Buf)>,
     ts: Option<Profiler>,
+    /// Copy drafts from earlier text where possible, instead of running the drafter.
+    pub copying: bool,
+    /// What `plan` holds.
+    planned: std::sync::Mutex<Vec<[u32; 3]>>,
 }
 
 /// Which parts of a step to record.
@@ -294,6 +331,8 @@ pub enum Pass {
     Decode,
     /// Draft a block, verify it with the target and commit what matches.
     Speculate,
+    /// Only the drafting part of `Speculate`, for profiling.
+    Draft,
     /// Draft and verify, but leave acceptance to the CPU (used when sampling).
     SpeculateSample,
     /// One decode step whose candidates are read by the CPU.
@@ -385,6 +424,10 @@ impl GpuModel {
             no_seen: sc("empty mask", vocab / 8),
             out: sc("output", OUT_RING as u64 * 4),
             steps: sc("step sizes", OUT_RING as u64 * 4),
+            history: sc("tokens", (CONTEXT_LIMIT as u64 + 512) * 4),
+            found: sc("copy search", 16),
+            plan: sc("drafter plan", MAX_DRAFT_STEPS as u64 * 12),
+            sizes: sc("drafter sizes", MAX_DRAFT_STEPS as u64 * 12),
             cand: sc("candidates", rows * TOP_K as u64 * 8),
             parts: sc("attention parts", (MAX_PARTS * TILE * 66 * 16) as u64 * most_heads),
             rope: gpu.upload(MemKind::Scratch, "rotary table", bytemuck::cast_slice(&rope)),
@@ -405,6 +448,8 @@ impl GpuModel {
             graph: Graph::default(),
             checkpoint: vec![],
             ts: None,
+            copying: true,
+            planned: Default::default(),
         };
         m.reserve(2048)?;
         Ok(m)
@@ -431,7 +476,7 @@ impl GpuModel {
         if tokens <= self.capacity {
             return Ok(());
         }
-        let limit = self.cfg.max_context.min(1280 * 256 - 256 * 256);
+        let limit = self.cfg.max_context.min(CONTEXT_LIMIT);
         ensure!(tokens <= limit, "the context is full: {tokens} tokens, the model supports {limit}");
         let cap = tokens.next_power_of_two().clamp(2048, limit);
         // Room for a rejected draft past the last committed token.
@@ -745,7 +790,7 @@ impl GpuModel {
                 Kernel::Accept,
                 &[("ROWS", rows), ("OUT_RING", OUT_RING as u32)],
                 &[rows, self.head.groups, 0, 0],
-                &[(1, &s.best), (2, &s.state), (3, &s.out), (4, &s.steps)],
+                &[(1, &s.best), (2, &s.state), (3, &s.out), (4, &s.steps), (5, &s.history)],
             )),
         };
         let topk = |k: u32| Op {
@@ -779,6 +824,18 @@ impl GpuModel {
                 g.inject.push(self.matmul("draft kv", &l.qkv, kv_groups, x, hb, &s.y, None));
                 g.inject.push(self.heads(cache, &l.qk_norm, 0, kvh, 2 * kvh * 128, 2, eps));
             }
+
+            let copy = |search: u32, bufs: &[(u32, &Buf)]| {
+                let defs = [("SEARCH", search), ("BLOCK", block), ("SHORTEST", SHORTEST_COPY)];
+                Op {
+                    label: "copy search",
+                    dims: if search == 1 { Dims::Reach(256) } else { Dims::Fixed(1) },
+                    scan: None,
+                    shapes: single(self.stage(Kernel::Copy, &defs, &[], bufs)),
+                }
+            };
+            let find = [(0, &s.state), (1, &s.history), (2, &s.found)];
+            g.copy = vec![copy(1, &find), copy(0, &[&find[..], &[(3, &s.plan), (4, &s.sizes)]].concat())];
 
             // The block itself.
             let conv = |side: u32, base: &Buf, pre: Option<&Buf>| {
@@ -885,21 +942,87 @@ impl GpuModel {
                 add(&mut seq, &g.inject, 1);
                 add(&mut seq, if what == Pass::Decode { &g.accept_one } else { &g.sample_topk }, 1);
             }
+            Pass::Draft => add(&mut seq, &g.draft, block),
             Pass::Speculate | Pass::SpeculateSample => {
-                add(&mut seq, &g.draft, block);
+                if !self.copying {
+                    add(&mut seq, &g.draft, block);
+                }
                 target(g, &mut seq, block);
                 add(&mut seq, &g.head_block, block);
                 add(&mut seq, &g.inject, block);
                 add(&mut seq, if what == Pass::Speculate { &g.accept_block } else { &g.sample_topk }, block);
             }
         }
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        for (i, (op, t)) in seq.iter().enumerate() {
-            op.record(&mut pass, *t, self.reach as u32);
+        let reach = self.reach as u32;
+        let mut marks = 0;
+        let mut mark = |pass: &mut wgpu::ComputePass, label| {
             if let Some(ts) = &self.ts {
-                ts.mark(&mut pass, i, op.label);
+                ts.mark(pass, marks, label);
+            }
+            marks += 1;
+        };
+        let copying = self.copying && matches!(what, Pass::Speculate | Pass::SpeculateSample);
+        if copying {
+            self.plan_draft(reach);
+        }
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        if copying {
+            for op in &g.copy {
+                op.record(&mut pass, 1, reach);
+                mark(&mut pass, op.label);
+            }
+            let mut i = 0;
+            for op in &g.draft {
+                op.steps(block, reach, |stage, _| {
+                    stage.dispatch_sized(&mut pass, &self.s.sizes, i);
+                    i += 1;
+                });
+                mark(&mut pass, op.label);
             }
         }
+        for (op, t) in &seq {
+            op.record(&mut pass, *t, reach);
+            mark(&mut pass, op.label);
+        }
+    }
+
+    /// Upload the sizes of the drafter's dispatches when they changed. Takes effect with the next
+    /// submission, so steps that are already queued keep theirs.
+    fn plan_draft(&self, reach: u32) {
+        let mut plan: Vec<[u32; 3]> = vec![];
+        for op in &self.graph.draft {
+            op.steps(self.block() as u32, reach, |_, size| plan.push(size));
+        }
+        assert!(plan.len() <= MAX_DRAFT_STEPS);
+        let mut last = self.planned.lock().unwrap();
+        if *last != plan {
+            self.gpu.queue.write_buffer(self.s.plan.raw(), 0, bytemuck::cast_slice(&plan));
+            *last = plan;
+        }
+    }
+
+    /// Research hook: run the target on `n` tokens up to the scan of attention layer `il` and
+    /// return that layer's rotated queries, `[token][head][128]`.
+    #[doc(hidden)]
+    pub fn queries(&self, il: usize, n: usize) -> Result<Vec<f32>> {
+        let nth = self.layers[..il].iter().filter(|l| l.kind != LayerKind::Conv).count();
+        let mut scans = self.graph.target.iter().enumerate().filter(|(_, o)| o.label == "attention");
+        let end = scans.nth(nth).expect("an attention layer").0;
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        for op in &self.graph.target[..end] {
+            op.record(&mut pass, n as u32, self.reach as u32);
+        }
+        drop(pass);
+        self.gpu.queue.submit([enc.finish()]);
+        let raw = self.read(self.s.q.raw(), 0, (n * self.cfg.attn.heads * 128 * 4) as u64)?;
+        Ok(bytemuck::cast_slice(&raw).to_vec())
+    }
+
+    /// Research hook: the key and value buffers of attention layer `il`.
+    #[doc(hidden)]
+    pub fn cache_buffers(&self, il: usize) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
+        self.caches[il].as_ref().ok().map(|c| (c.k.raw(), c.v.raw()))
     }
 
     /// Set the batch: `tokens` will be processed at position `past`.
@@ -908,6 +1031,12 @@ impl GpuModel {
         let q = &self.gpu.queue;
         q.write_buffer(self.s.state.raw(), 0, bytemuck::bytes_of(&head));
         q.write_buffer(self.s.state.raw(), 32, bytemuck::cast_slice(tokens));
+        self.write_history(head.past as usize, tokens);
+    }
+
+    /// Note which tokens stand at the positions from `at`, for drafts copied from earlier text.
+    pub(crate) fn write_history(&self, at: usize, tokens: &[u32]) {
+        self.gpu.queue.write_buffer(self.s.history.raw(), at as u64 * 4, bytemuck::cast_slice(tokens));
     }
 
     /// Choose which tokens the repetition penalty applies to.
@@ -994,28 +1123,29 @@ impl GpuModel {
     }
 
     /// Read the drafted tokens and the candidates of one step in a single round trip.
-    pub fn read_step(&self, rows: usize) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>)> {
+    pub fn read_step(&self, rows: usize) -> Result<(StateHead, Vec<u32>, Vec<Vec<(u32, f32)>>)> {
         let d = &self.gpu.device;
         let (t, c) = (rows as u64 * 4, (rows * TOP_K * 8) as u64);
         let staging = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("step"),
-            size: t + c,
+            size: 32 + t + c,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut enc = d.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(self.s.state.raw(), 32, &staging, 0, t);
-        enc.copy_buffer_to_buffer(self.s.cand.raw(), 0, &staging, t, c);
+        enc.copy_buffer_to_buffer(self.s.state.raw(), 0, &staging, 0, 32 + t);
+        enc.copy_buffer_to_buffer(self.s.cand.raw(), 0, &staging, 32 + t, c);
         self.gpu.queue.submit([enc.finish()]);
         staging.map_async(wgpu::MapMode::Read, .., |_| {});
         self.gpu.wait()?;
         let view = staging.get_mapped_range(..)?;
-        let words: &[u32] = bytemuck::cast_slice(&view);
+        let head = bytemuck::pod_read_unaligned(&view[..32]);
+        let words: &[u32] = bytemuck::cast_slice(&view[32..]);
         let cands = words[rows..]
             .chunks_exact(TOP_K * 2)
             .map(|r| r.chunks_exact(2).map(|p| (p[1], f32::from_bits(p[0]))).collect())
             .collect();
-        Ok((words[..rows].to_vec(), cands))
+        Ok((head, words[..rows].to_vec(), cands))
     }
 
     // ---- profiling ----------------------------------------------------------------------
