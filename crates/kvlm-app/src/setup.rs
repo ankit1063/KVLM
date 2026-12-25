@@ -84,7 +84,7 @@ pub fn view(s: &App, t: &Theme) -> El {
         Stage::Broken(e) => column
             .child(text("The model could not be loaded").font(TITLE).color(k.c.text_base))
             .child(body(e))
-            .child(body("KVLM needs a GPU with Vulkan, DirectX 12 or Metal and about 2 GB of free graphics memory. Close other GPU programs and try again."))
+            .child(body("KVLM needs a GPU with a current driver and about 2 GB of free graphics memory. Close other GPU programs and try again."))
             .child(row().child(
                 Button::new("Try again").variant(ButtonVariant::Submit).on_press(|s: &mut App| s.reload(s.kv)).build(k),
             )),

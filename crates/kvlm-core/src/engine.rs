@@ -494,13 +494,14 @@ impl Policy {
             return;
         }
         self.rounds += 1;
-        ema(&mut self.gain, gained as f64, 0.15);
-        if self.mode != Speculation::Adaptive || self.rounds < 8 || self.cost_round == 0.0 {
+        ema(&mut self.gain, gained as f64, 0.08);
+        if self.mode != Speculation::Adaptive || self.rounds < 16 || self.cost_round == 0.0 {
             return;
         }
         // Until a plain step has been timed, assume a round costs twice as much.
         let plain = if self.cost_plain > 0.0 { self.cost_plain } else { self.cost_round / 2.0 };
-        if self.gain / self.cost_round < 1.0 / plain {
+        // Gains per round scatter widely, so ask for a clear loss before giving up on drafting.
+        if self.gain / self.cost_round < 0.9 / plain {
             self.plain_left = self.backoff;
             self.backoff = (self.backoff * 2).min(256);
             self.rounds = 0;

@@ -1,0 +1,140 @@
+# KVLM
+
+A small, fast engine for running a language model on your own GPU, with a desktop app that shows what the engine is doing while it writes. It is written in Rust. One set of GPU kernels runs on Windows through Vulkan and on Apple silicon through Metal.
+
+![A finished reply, with the engine panel on the right](docs/images/chat-light.png)
+
+KVLM runs [LFM3 1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) by LiquidAI in 4-bit form, together with its DFlash 2 drafter. It does not wrap another engine: file loading, tokenizer, kernels, cache and decoding loop are all in this repository.
+
+## Download
+
+Get the latest version from [Releases](https://github.com/ankit1063/KVLM/releases/latest).
+
+| Computer | File | Needs |
+| --- | --- | --- |
+| Windows 10 or 11 | `kvlm-windows-x86_64.zip` | An NVIDIA, AMD or Intel GPU with a current driver (Vulkan) and about 2 GB of free graphics memory |
+| Mac with Apple silicon | the `.dmg` file | macOS 13 or later |
+
+Unpack or open it and start KVLM. On first start the app downloads the model (1.28 GB) from Hugging Face. After that it works offline, and nothing you type leaves your computer.
+
+The downloads are not signed with a paid developer certificate, so both systems warn you the first time. On Windows choose **More info**, then **Run anyway**. On a Mac open **System Settings, Privacy & Security** and choose **Open Anyway**.
+
+## What the app shows
+
+- **Rounds.** Each column is one round of speculative decoding: blue tokens were drafted by the small model and kept, the amber one was written by the large model.
+- **Speed** of writing and of reading the prompt, and the time to the first token.
+- **Tokens** in the reply: prompt tokens reused from the cache, newly read, spent on thinking, and in the answer.
+- **Graphics memory**, split into model, drafter, conversation cache, short-term state and working space.
+- **The model's reasoning**, live, folded away once the answer starts.
+- **Settings** for thinking, drafting, cache precision and temperature.
+
+![The model thinking, dark theme](docs/images/thinking-dark.png)
+
+## Benchmarks
+
+Measured on 26 December 2026 against Ollama 0.40.24, with the same model file, the same drafter and the same prompts, on a laptop with an NVIDIA RTX 4070 (8 GB), an Intel i7-14700HX and Windows 11. Decoding is greedy, replies are up to 384 tokens long, and KVLM uses its default 8-bit cache.
+
+**Writing speed**, in tokens per second. Higher is better.
+
+| | KVLM | Ollama | Difference |
+| --- | --- | --- | --- |
+| Short prompts, DFlash 2 | **320** | 259 | +24% |
+| Short prompts, no drafting | **198** | 177 | +12% |
+| Prompts of 2,100 to 2,500 tokens, DFlash 2 | **485** | 446 | +9% |
+| Prompts of 2,100 to 2,500 tokens, no drafting | **197** | 183 | +8% |
+
+**Reading speed** for prompts of 2,100 to 2,500 tokens, in tokens per second.
+
+| | KVLM | Ollama |
+| --- | --- | --- |
+| No drafting | 5,892 | **12,076** |
+| DFlash 2 | 5,543 | **11,035** |
+
+What to know about these numbers:
+
+- Ollama reads long prompts about twice as fast. For 2,500 tokens that is 0.2 seconds against 0.4.
+- Ollama drafts 4 tokens at a time by default and reached 244 tokens per second that way. The table uses 15, its best setting.
+- Drafting helps most where text is predictable. Over the eight short prompts KVLM ranged from 176 to 630 tokens per second, and on one of them, explaining why the sky is blue, Ollama was faster (220 against 176).
+- The sample is small: eight short prompts, run at least twice each, and three long ones, run once each. Treat differences below about 10% as close to a tie.
+- Speeds are totals over all prompts, using each engine's own timing. The laptop was in normal use with a file sync running. In an earlier run of a previous build, with less going on, both engines were faster: 369 against 302 with DFlash 2.
+- This compares KVLM with Ollama only. Other engines were not measured, and neither was any Mac.
+
+Run it yourself with [`bench/bench.py`](bench/bench.py), which also explains how to set up the Ollama models.
+
+## How it works
+
+**Speculative decoding with DFlash 2.** A small drafter proposes 15 tokens at once. The large model checks them in a single pass and keeps the longest prefix it agrees with, plus one token of its own. With greedy decoding the text is exactly the text the large model writes alone. When a passage is hard to draft, KVLM measures that drafting does not pay and switches to plain decoding for a while.
+
+**A smaller KV cache.** Keys and values are stored in 16, 8 or 4 bits, with one scale per 32 values. The 4-bit format first applies a Walsh-Hadamard rotation, which spreads outliers so that 15 levels lose less. Follow-up messages reuse the cache instead of reading the conversation again.
+
+**Integer kernels.** Activations are quantised to 8 bits in blocks that line up with the weight blocks, so matrix products use the GPU's packed dot product. Weights are interleaved over 32 rows. The attention kernel never stores a score matrix: it folds the softmax into its scan of the context, and up to 16 tokens share every key they read.
+
+**The GPU is never idle.** Up to three steps are queued ahead. Accepting drafted tokens happens on the GPU, so a step does not wait for the CPU.
+
+### Cache precision
+
+Measured over 250 positions of one long English document, a small sample, against the 16-bit cache:
+
+| Cache | Memory for the test | Same most likely token | KL divergence |
+| --- | --- | --- | --- |
+| 16-bit | 94 MB | 100% | 0 |
+| 8-bit (default) | 50 MB | 97.6% | 0.0014 |
+| 4-bit | 26 MB | 93.6% | 0.021 |
+
+## What was tested
+
+| | Windows, NVIDIA RTX 4070 | Windows, Intel UHD | Apple silicon |
+| --- | --- | --- | --- |
+| App opens and answers | Yes | Not tested | Not tested |
+| Engine writes correct text | Yes | Yes | Not yet confirmed |
+| Speculative text equals plain text (greedy) | 18 of 18 replies | 1 of 1 | Not yet confirmed |
+| Speed measured | Yes | 41 tokens per second in one short reply | No |
+
+The tokenizer agrees with llama.cpp on 841 of 842 test texts. The one difference is on purpose: a `<think>` typed by the user stays plain text. AMD GPUs have not been tested.
+
+## Command line
+
+`kvlm-cli` is the engine without the window.
+
+```
+kvlm-cli download
+kvlm-cli run "Explain what a hash map is"
+kvlm-cli run --kv q4 --draft off --no-think "Name three rivers"
+kvlm-cli devices
+kvlm-cli bench bench/prompts.txt
+```
+
+## Build from source
+
+You need a current stable [Rust](https://rustup.rs) toolchain.
+
+```
+cargo run --release -p kvlm-app
+cargo test --release -p kvlm-core --lib
+```
+
+| Folder | Contents |
+| --- | --- |
+| `crates/kvlm-core` | The engine: GGUF reader, tokenizer, WGSL kernels, cache, sampling, DFlash 2 loop, model download |
+| `crates/kvlm-app` | The desktop app, built with [Rune](https://github.com/anomalyco/rune) |
+| `crates/kvlm-cli` | The command line tool |
+| `bench` | The benchmark script and its prompts |
+
+Two developer tools check the engine against references. `gpucheck` compares the GPU's logits with a plain CPU implementation and times every kernel. `selftest` checks that speculative and plain decoding agree, that follow-up messages reuse the cache correctly, and how much each cache format loses.
+
+## Limits
+
+- KVLM runs one model, LFM3 1.7B, in one 4-bit format.
+- There is no server or API yet, only the app and the command line.
+- One conversation at a time. Chats are not saved when you close the app.
+
+## Credits
+
+- [LiquidAI](https://huggingface.co/LiquidAI) for LFM3 1.7B and its DFlash 2 drafter. The weights are under the LFM Open License v1.0, which limits commercial use by companies above a revenue threshold. Read it before using the model at work.
+- [samir-vllm](https://github.com/samir-sarwar/samir-vllm) and its video series, for how an inference engine is put together.
+- [neuralsplice](https://github.com/joshuaswarren/neuralsplice), for the idea of measuring whether drafting pays and backing off when it does not.
+- [QuaRot](https://arxiv.org/abs/2404.00456), for rotating values before low-bit quantisation.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp), which defines the GGUF format and served as a reference for correct output.
+- [Rune](https://github.com/anomalyco/rune), the UI framework.
+
+KVLM's own code is under the [MIT License](LICENSE).

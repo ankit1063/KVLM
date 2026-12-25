@@ -8,6 +8,7 @@ use kvlm_core::{
     tokenizer::StreamDecoder,
 };
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -67,7 +68,15 @@ pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Link {
             };
             let mut engine = None;
             for c in inbox {
-                run(c, &mut engine, &stop, &send);
+                // A driver error panics deep inside wgpu. Report it and drop the engine, so that
+                // the window can offer to load it again.
+                let done = catch_unwind(AssertUnwindSafe(|| run(c, &mut engine, &stop, &send)));
+                if let Err(e) = done {
+                    let text = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied());
+                    let first = text.and_then(|t| t.lines().find(|l| !l.trim().is_empty())).unwrap_or("unknown error");
+                    engine = None;
+                    send(Update::LoadFailed(format!("The engine stopped unexpectedly: {first}")));
+                }
             }
         })
         .expect("the system can start a thread");

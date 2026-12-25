@@ -1,4 +1,4 @@
-//! GPU backend on wgpu: Vulkan or DirectX 12 on Windows, Metal on Apple silicon.
+//! GPU backend on wgpu: Vulkan on Windows, Metal on Apple silicon.
 //!
 //! * [`Gpu`]     device, pipeline cache and memory accounting
 //! * [`weights`] re-packing of GGUF blocks into the kernels' interleaved layout
@@ -69,20 +69,16 @@ pub struct Gpu {
 
 fn adapters() -> Vec<wgpu::Adapter> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let mut all = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     all.retain(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
-    // Fastest first: discrete before integrated, native Vulkan/Metal before DirectX.
-    all.sort_by_key(|a| {
-        let i = a.get_info();
-        (i.device_type != wgpu::DeviceType::DiscreteGpu, i.backend == wgpu::Backend::Dx12)
-    });
+    all.sort_by_key(|a| a.get_info().device_type != wgpu::DeviceType::DiscreteGpu);
     all
 }
 
-/// GPUs in order of preference. The default is index 0.
+/// GPUs in order of preference, discrete ones first. The default is index 0.
 pub fn list_devices() -> Vec<DeviceInfo> {
     adapters()
         .iter()
@@ -104,7 +100,7 @@ impl Gpu {
         let adapter = adapters()
             .into_iter()
             .nth(index.unwrap_or(0))
-            .context("no usable GPU found (Vulkan, DirectX 12 or Metal is required)")?;
+            .context("no usable GPU found (Vulkan or Metal is required)")?;
         let info = adapter.get_info();
         let have = adapter.features();
         let wanted = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;

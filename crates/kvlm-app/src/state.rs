@@ -215,7 +215,12 @@ impl App {
                 (self.device, self.drafter, self.stage) = (device, drafter, Stage::Ready);
                 self.stats.memory = memory;
             }
-            Update::LoadFailed(e) => self.stage = Stage::Broken(e),
+            Update::LoadFailed(e) => {
+                if self.busy {
+                    self.finish();
+                }
+                self.stage = Stage::Broken(e);
+            }
             Update::Prompt { done, total } => self.prompt = Some((done, total)),
             Update::Tokens { text, gained, drafted, stats } => {
                 self.prompt = None;

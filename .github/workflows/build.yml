@@ -19,8 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, name: windows-x64, format: win-zip }
-          - { os: macos-15, name: macos-arm64, format: dmg }
+          - { os: windows-latest, name: windows-x64 }
+          - { os: macos-15, name: macos-arm64 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -28,7 +28,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/cache@v4
+      - id: cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -40,16 +41,40 @@ jobs:
       - run: cargo build --release --locked -p kvlm-app -p kvlm-cli
       - name: Install Rune's packaging tool
         run: command -v rune || cargo install --git https://github.com/anomalyco/rune --rev "$RUNE_REV" rune-cli --locked
-      - name: Package the app
+      # Saved before packaging, so that a packaging error does not cost a full rebuild.
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+      - name: Package for Windows
+        if: runner.os == 'Windows'
         run: |
-          bin=target/release/kvlm; [ "$RUNNER_OS" = Windows ] && bin+=.exe
-          sign=(); [ "$RUNNER_OS" = macOS ] && sign=(--sign-identity -)
-          rune bundle -p kvlm-app --bin-path "$bin" --format ${{ matrix.format }} --resource LICENSE --out-dir dist "${sign[@]}"
-          mkdir -p out
-          cp dist/*.zip dist/*.dmg out/ 2>/dev/null || true
-          cli=target/release/kvlm-cli; [ "$RUNNER_OS" = Windows ] && cli+=.exe
-          cp "$cli" "out/kvlm-cli-${{ matrix.name }}$([ "$RUNNER_OS" = Windows ] && echo .exe)"
-          ls -la out
+          rune bundle -p kvlm-app --bin-path target/release/kvlm.exe --format win-zip --resource LICENSE --out-dir dist
+          mkdir out
+          cp dist/*.zip out/
+          cp target/release/kvlm-cli.exe out/kvlm-cli-windows-x64.exe
+      # `logged` repeats the output of a failed command as an annotation on the run's page.
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          logged() {
+            if "$@" > log.txt 2>&1; then cat log.txt; return 0; fi
+            cat log.txt
+            echo "::error title=$1 failed::$(tail -c 1500 log.txt | tr '\n' ' ')"
+            return 1
+          }
+          logged rune bundle -p kvlm-app --bin-path target/release/kvlm --format app --resource LICENSE --out-dir dist --sign-identity -
+          logged codesign --verify --deep --strict dist/KVLM.app
+          mkdir -p out image
+          cp -R dist/KVLM.app image/
+          ln -s /Applications image/Applications
+          logged hdiutil create -volname KVLM -srcfolder image -ov -format UDZO out/KVLM-macos-arm64.dmg
+          cp target/release/kvlm-cli out/kvlm-cli-macos-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -70,10 +95,15 @@ jobs:
       - name: Compare plain and speculative replies
         run: |
           ask() { ./kvlm-cli run --greedy --max 200 --draft "$1" "Write a Python function that checks whether a number is prime."; }
-          ask off > plain.txt
-          ask always > drafted.txt
+          ask off > plain.txt 2> plain.log || { echo "::error title=Plain run failed::$(tail -c 1500 plain.log | tr '\n' ' ')"; exit 1; }
+          ask always > drafted.txt 2> drafted.log || { echo "::error title=Drafted run failed::$(tail -c 1500 drafted.log | tr '\n' ' ')"; exit 1; }
           cat plain.txt
-          diff plain.txt drafted.txt && echo "The replies are identical."
+          echo "::notice title=Reply::$(head -c 1200 plain.txt | tr '\n' ' ')"
+          echo "::notice title=GPU and speeds::$(./kvlm-cli devices | tr '\n' ' ') plain: $(tail -1 plain.log) drafted: $(tail -1 drafted.log)"
+          if ! diff plain.txt drafted.txt > diff.txt; then
+            echo "::error title=The replies differ::$(head -c 1200 diff.txt | tr '\n' ' ')"; exit 1
+          fi
+          echo "::notice title=Result::The plain and drafted replies are identical."
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
