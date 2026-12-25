@@ -158,6 +158,10 @@ impl Engine {
     pub fn kv_precision(&self) -> KvPrecision {
         self.model.kv_precision()
     }
+    /// The longest conversation this model and engine can hold.
+    pub fn context_limit(&self) -> usize {
+        self.model.context_limit()
+    }
     pub fn context_capacity(&self) -> usize {
         self.model.capacity()
     }

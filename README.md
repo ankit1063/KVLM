@@ -132,6 +132,8 @@ The Apple silicon column comes from one of GitHub's virtual Macs. Its virtual GP
 
 The tokenizer agrees with llama.cpp on 841 of 842 test texts. The one difference is on purpose: a `<think>` typed by the user stays plain text. AMD GPUs have not been tested.
 
+The server was tested with the `ollama` program 0.40.24 and the Python libraries `ollama` 0.4.7 and `openai` 1.68.2. In ten requests that offered two tools, eight of which needed one, the model chose correctly every time. The prompts match the model's own chat template exactly in the 14 variants compared.
+
 ## Command line
 
 `kvlm-cli` is the engine without the window.
@@ -147,15 +149,34 @@ kvlm-cli bench bench/prompts.txt
 kvlm-cli serve
 ```
 
-### Use KVLM from other programs
+### Use KVLM in place of Ollama
 
-`kvlm-cli serve` offers the chat part of the OpenAI API at `http://127.0.0.1:8017/v1`, model name `lfm3-1.7b`. Any key works. Programs that let you set the address of an OpenAI-compatible server can use it.
+`kvlm-cli serve` speaks [Ollama's API](https://github.com/ollama/ollama/blob/main/docs/api.md) on Ollama's port, so programs made for Ollama can use KVLM without changes. The address is `http://127.0.0.1:11434` and the model is `lfm3:1.7b`. If Ollama is running and has that port, KVLM takes 11435 and says so; `--port` picks another.
 
 ```
-curl http://127.0.0.1:8017/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\": [{\"role\": \"user\", \"content\": \"Name three rivers\"}]}"
+curl http://127.0.0.1:11434/api/chat -d "{\"model\": \"lfm3:1.7b\", \"messages\": [{\"role\": \"user\", \"content\": \"Name three rivers\"}]}"
 ```
 
-It supports streaming, `temperature`, `top_p`, `seed`, `max_tokens`, `stop`, and `reasoning_effort: "none"` to answer without thinking first. Reasoning arrives separately as `reasoning_content`. Tool calls, images and enforced JSON are refused with an error, so coding agents that depend on tools will not work. Only programs on your own computer can connect, and web pages from elsewhere are turned away. Replies are written one at a time.
+Even the `ollama` program works with it: `ollama run lfm3:1.7b`, `list`, `ps` and `show`. If KVLM is on 11435, set `OLLAMA_HOST=127.0.0.1:11435` first.
+
+| Address | What it does |
+| --- | --- |
+| `POST /api/chat`, `POST /api/generate` | Write text, streamed or whole, with thinking and timings. `/api/chat` also calls tools. |
+| `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `GET /api/version` | Describe the model and the server |
+| `POST /api/pull` | Succeeds for `lfm3:1.7b`, which is already there |
+| `POST /v1/chat/completions`, `GET /v1/models` | The OpenAI API, as Ollama offers it. Any key works. |
+
+Supported options are `temperature`, `top_k`, `top_p`, `repeat_penalty`, `seed`, `num_predict` and `stop`. The context grows as needed, so `num_ctx` has no effect. Other options are ignored, and the server's log names them for `/api` requests.
+
+What differs from Ollama:
+
+- There is one model, and it stays in memory until you stop the server.
+- Images, enforced JSON output, embeddings and the `context` field of `/api/generate` are refused with an error.
+- `tool_choice` can switch tools off but cannot force a call.
+- Only programs on your own computer can connect, and websites are turned away.
+- Replies are written one at a time. Further requests wait.
+
+The log shows the time, result, duration and address of each request, never its text.
 
 ## Build from source
 
@@ -178,7 +199,7 @@ Developer tools check the engine. `gpucheck` compares the GPU's logits with a pl
 ## Limits
 
 - KVLM runs one model, LFM3 1.7B, in one 4-bit format.
-- The server is part of the command line tool, not of the app, and cannot call tools.
+- The server is part of the command line tool, not of the app.
 - One conversation at a time. Chats are not saved when you close the app.
 
 ## Credits
@@ -188,6 +209,7 @@ Developer tools check the engine. `gpucheck` compares the GPU's logits with a pl
 - [LoopedWSP](https://github.com/mbzuai-oryx/LoopedWSP) by Abdelrahman Elsayed, Ahmed Heakl and co-authors ([paper](https://arxiv.org/abs/2612.41432)), for the puzzle networks. Their weights are included unchanged under the MIT License.
 - [neuralsplice](https://github.com/joshuaswarren/neuralsplice), for the idea of measuring whether drafting pays and backing off when it does not.
 - [Strata](https://github.com/niko1221/strata) by Niko1221 and contributors (MIT), for drafting by looking up repeated text, for distrusting copies after a failure, and for the example of serving local programs. No code was copied.
+- [Ollama](https://github.com/ollama/ollama) (MIT), whose API the server follows. The server's code is our own.
 - [QuaRot](https://arxiv.org/abs/2404.00456), for rotating values before low-bit quantisation.
 - [llama.cpp](https://github.com/ggml-org/llama.cpp), which defines the GGUF format and served as a reference for correct output.
 - [Rune](https://github.com/anomalyco/rune), the UI framework.

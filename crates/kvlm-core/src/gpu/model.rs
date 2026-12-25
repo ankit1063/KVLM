@@ -469,6 +469,11 @@ impl GpuModel {
         self.kv
     }
 
+    /// The most positions the cache can grow to.
+    pub fn context_limit(&self) -> usize {
+        self.cfg.max_context.min(CONTEXT_LIMIT)
+    }
+
     /// Make room for `tokens` positions. Grows by doubling and keeps the cached content.
     /// Steps recorded after this may not go past `tokens`.
     pub fn reserve(&mut self, tokens: usize) -> Result<()> {
@@ -476,7 +481,7 @@ impl GpuModel {
         if tokens <= self.capacity {
             return Ok(());
         }
-        let limit = self.cfg.max_context.min(CONTEXT_LIMIT);
+        let limit = self.context_limit();
         ensure!(tokens <= limit, "the context is full: {tokens} tokens, the model supports {limit}");
         let cap = tokens.next_power_of_two().clamp(2048, limit);
         // Room for a rejected draft past the last committed token.

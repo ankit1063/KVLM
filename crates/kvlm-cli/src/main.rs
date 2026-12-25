@@ -16,7 +16,7 @@ kvlm-cli download                 fetch the model (1.28 GB)
 kvlm-cli devices                  list the GPUs
 kvlm-cli run [options] <message>  answer one message
 kvlm-cli bench [options] <file>   time every prompt in a file, one per line
-kvlm-cli serve [options]          let other programs on this computer use the model
+kvlm-cli serve [options]          answer other programs on this computer like Ollama does
 kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model needed
 
   --draft adaptive|always|off     DFlash 2 speculative decoding (default: adaptive)
@@ -24,7 +24,7 @@ kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model
   --device <n>                    GPU number from `devices`
   --max <n>                       longest reply in tokens (run: 4096, bench: 384)
   --runs <n>                      timed runs of each prompt (default: 3)
-  --port <n>                      serve: port to listen on (default: 8017)
+  --port <n>                      serve: port to listen on (default: 11434, Ollama's; 11435 if taken)
   --no-copy                       never copy drafts from earlier text
   --greedy                        always take the likeliest token (bench does)
   --no-think                      answer without reasoning first
@@ -36,7 +36,7 @@ struct Options {
     device: Option<usize>,
     max: Option<usize>,
     runs: usize,
-    port: u16,
+    port: Option<u16>,
     copy: bool,
     greedy: bool,
     thinking: bool,
@@ -51,7 +51,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
         device: None,
         max: None,
         runs: 3,
-        port: 8017,
+        port: None,
         copy: true,
         greedy: false,
         thinking: true,
@@ -81,7 +81,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--max" => o.max = Some(value()?.parse()?),
             "--runs" => o.runs = value()?.parse::<usize>()?.max(1),
             "--net" => o.net = Some(value()?),
-            "--port" => o.port = value()?.parse()?,
+            "--port" => o.port = Some(value()?.parse()?),
             "--no-copy" => o.copy = false,
             "--greedy" => o.greedy = true,
             "--no-think" => o.thinking = false,
@@ -106,7 +106,10 @@ fn main() -> Result<()> {
         }
         "run" if !o.rest.is_empty() => run(&o),
         "bench" if o.rest.len() == 1 => bench(&o),
-        "serve" if o.rest.is_empty() => server::serve(load(&o)?, o.port, o.draft),
+        "serve" if o.rest.is_empty() => {
+            let port = server::listen(o.port)?;
+            server::serve(port, load(&o)?, o.draft, o.copy)
+        },
         "solve" if o.rest.len() == 1 => solve(&o),
         _ => {
             println!("{HELP}");

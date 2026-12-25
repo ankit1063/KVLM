@@ -191,6 +191,13 @@ impl Tokenizer {
         }
     }
 
+    /// Like [`Self::decode`], but with control tokens such as `<|im_end|>` written out.
+    pub fn decode_all(&self, ids: &[u32]) -> String {
+        let name = |id: u32| self.special.iter().find(|s| s.1 == id).map(|s| s.0.as_bytes());
+        let bytes: Vec<u8> = ids.iter().flat_map(|&i| name(i).unwrap_or(self.piece(i))).copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
         let bytes: Vec<u8> = ids.iter().flat_map(|&i| self.piece(i)).copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
