@@ -181,9 +181,20 @@ fn settings(s: &App, t: &Theme) -> El {
         .value_text(format!("{:.2}", s.temperature))
         .on_change(|s: &mut App, v, _| s.temperature = v)
         .build(k);
+    let solvers = SegmentedControl::new(&["On", "Off"], Some(!s.solvers as usize))
+        .key("solvers")
+        .label("Puzzle networks")
+        .width(Some(INNER))
+        .on_pick(|s: &mut App, i, _: &mut Tx| s.solvers = i == 0)
+        .build(k);
     section("Settings", t)
         .gap(16.0)
         .child(row_of("Drafting", "Never changes what the model would write, only how fast.", spec))
+        .child(row_of(
+            "Puzzle networks",
+            "Small exact networks answer mazes, Sudoku, Tower of Hanoi and similar puzzles. Every answer is checked.",
+            solvers,
+        ))
         .child(row_of("Conversation memory", "Fewer bits use less memory. Changing this reloads the model.", kv))
         .child(row_of(
             &format!("Temperature {:.2}", s.temperature),

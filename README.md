@@ -25,8 +25,9 @@ The downloads are not signed with a paid developer certificate, so both systems 
 - **Speed** of writing and of reading the prompt, and the time to the first token.
 - **Tokens** in the reply: prompt tokens reused from the cache, newly read, spent on thinking, and in the answer.
 - **Graphics memory**, split into model, drafter, conversation cache, short-term state and working space.
+- **Puzzle answers** from small exact networks, described below.
 - **The model's reasoning**, live, folded away once the answer starts.
-- **Settings** for thinking, drafting, cache precision and temperature.
+- **Settings** for thinking, drafting, puzzle networks, cache precision and temperature.
 
 ![The model thinking, dark theme](docs/images/thinking-dark.png)
 
@@ -81,6 +82,30 @@ Measured over 250 positions of one long English document, a small sample, agains
 | 8-bit (default) | 50 MB | 97.6% | 0.0014 |
 | 4-bit | 26 MB | 93.6% | 0.021 |
 
+## Puzzles, solved exactly
+
+Small language models are poor at puzzles. In a quick trial LFM3 1.7B got 3 of 5 parities of 24 bits right, 3 of 5 shortest paths in graphs of 12 nodes, and failed the one Sudoku it was given.
+
+KVLM therefore includes eleven transformers from [LoopedWSP](https://github.com/mbzuai-oryx/LoopedWSP), a research project in which the weights were written by hand instead of trained. Each is a single block that loops until the puzzle is solved. Type or paste one of these puzzles into the chat and the matching network answers:
+
+| Puzzle | What to write |
+| --- | --- |
+| Maze, up to 128 x 128 | Rows of `#` for walls, spaces or dots for open cells, one `S` and one `G` |
+| Sudoku | Nine rows, or 81 characters in one line, with `0` or `.` for empty cells |
+| Tower of Hanoi, up to 20 disks | `Solve the Tower of Hanoi with 4 disks` |
+| Checker jumping, up to 40 per side | `Solve checker jumping with 3 checkers` |
+| Parity | `What is the parity of 0110101?` |
+| Shortest path in a graph, nodes 0 to 63 | `0>1 1>2 2>3 5>0 ? 0 3` |
+| Chain of assignments | `x3 = 7; x5 = x3 + 4; ? x5` |
+| Boolean expression | `not (True and False) or False` |
+| Closing brackets | `Close the brackets: [ { (` |
+
+Ordinary code checks every answer before you see it. If the check fails, the language model replies instead. The networks run on the CPU and need no extra download. Twelve random Sudokus with 28 givens took under 0.1 seconds each and a hard one from the project 0.6, a random 30 x 30 maze 0.06, and 16 disks of Hanoi (65,535 moves) 0.24. Sudokus that need much more searching can take far longer; press **Stop** to give up.
+
+Two more networks, `web_of_lies` and `shuffled_objects`, only understand the exact wording of their benchmark, so they are on the command line and not in the chat.
+
+These networks do not make the language model faster. The Rust version gave the same output as the project's own Python runner on all 173 random inputs tried, across ten of the networks. The eleventh, Sudoku, was not compared that way, but solved its example and twelve random puzzles.
+
 ## What was tested
 
 | | Windows, NVIDIA RTX 4070 | Windows, Intel UHD | Apple silicon |
@@ -100,6 +125,8 @@ The tokenizer agrees with llama.cpp on 841 of 842 test texts. The one difference
 kvlm-cli download
 kvlm-cli run "Explain what a hash map is"
 kvlm-cli run --kv q4 --draft off --no-think "Name three rivers"
+kvlm-cli solve "Solve the Tower of Hanoi with 4 disks"
+kvlm-cli solve maze.txt
 kvlm-cli devices
 kvlm-cli bench bench/prompts.txt
 ```
@@ -132,6 +159,7 @@ Two developer tools check the engine against references. `gpucheck` compares the
 
 - [LiquidAI](https://huggingface.co/LiquidAI) for LFM3 1.7B and its DFlash 2 drafter. The weights are under the LFM Open License v1.0, which limits commercial use by companies above a revenue threshold. Read it before using the model at work.
 - [samir-vllm](https://github.com/samir-sarwar/samir-vllm) and its video series, for how an inference engine is put together.
+- [LoopedWSP](https://github.com/mbzuai-oryx/LoopedWSP) by Abdelrahman Elsayed, Ahmed Heakl and co-authors ([paper](https://arxiv.org/abs/2612.41432)), for the puzzle networks. Their weights are included unchanged under the MIT License.
 - [neuralsplice](https://github.com/joshuaswarren/neuralsplice), for the idea of measuring whether drafting pays and backing off when it does not.
 - [QuaRot](https://arxiv.org/abs/2404.00456), for rotating values before low-bit quantisation.
 - [llama.cpp](https://github.com/ggml-org/llama.cpp), which defines the GGUF format and served as a reference for correct output.

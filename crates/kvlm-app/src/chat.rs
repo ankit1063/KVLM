@@ -4,15 +4,17 @@ use crate::{
     state::{App, Turn, stop_note},
     theme::{BODY, FIGURE, LABEL, TITLE, Theme},
 };
+use kvlm_core::looped::Puzzle;
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, Collapsible, ControlSize, Markdown, ScrollBar, Switch, TextArea};
 
 const WIDTH: f32 = 680.0;
 
-const STARTERS: [&str; 3] = [
+const STARTERS: [&str; 4] = [
     "Explain what a KV cache does, for someone who writes web apps",
     "Write a Rust function that merges two sorted lists",
     "Plan a quiet weekend in Lisbon with two museums",
+    "Solve the Tower of Hanoi with 4 disks",
 ];
 
 pub fn transcript(s: &App, t: &Theme) -> El {
@@ -57,14 +59,18 @@ fn empty(s: &App, t: &Theme) -> El {
 fn turn_view(s: &App, i: usize, turn: &Turn, t: &Theme) -> El {
     let k = &t.kit;
     let (thoughts, answer) = turn.parts();
+    // Mazes and grids only line up in a fixed-width font.
+    let font = if Puzzle::find(&turn.user).is_some() { LABEL.mono() } else { BODY };
     let question = row().w_full().justify_end().child(
         col().max_w(520.0).shrink().px(16.0).py(10.0).radius(14.0).fill(t.panel).child(
-            text(turn.user.as_str()).font(BODY).color(k.c.text_base).wrap().selectable(true),
+            text(turn.user.as_str()).font(font).color(k.c.text_base).wrap().wrap_anywhere().selectable(true),
         ),
     );
     let mut c = col().key(format!("turn-{i}")).w_full().gap(14.0).child(question);
 
-    if turn.thinking && (!thoughts.is_empty() || !turn.done) {
+    if s.solving && !turn.done {
+        c = c.child(text("Solving the puzzle with a looped network").font(LABEL).color(k.c.text_muted));
+    } else if turn.thinking && (!thoughts.is_empty() || !turn.done) {
         let open = turn.show_thoughts.unwrap_or(answer.is_none() && !turn.done);
         let title = match (answer, s.prompt.filter(|_| !turn.done)) {
             (_, Some((done, total))) if total > 512 => format!("Reading {done} of {total} tokens"),
@@ -109,7 +115,13 @@ fn footer(i: usize, turn: &Turn, t: &Theme) -> El {
         .gap(12.0)
         .items_center()
         .child(
-            text(format!("{} tokens at {:.0} per second", st.generated, st.decode_speed()))
+            text(match &turn.solved {
+                Some(v) => format!(
+                    "{}: checked answer from a looped network, {} loops in {:.2} s",
+                    v.title, v.loops, v.seconds
+                ),
+                None => format!("{} tokens at {:.0} per second", st.generated, st.decode_speed()),
+            })
                 .font(FIGURE.lh(18.0))
                 .color(k.c.text_muted),
         )

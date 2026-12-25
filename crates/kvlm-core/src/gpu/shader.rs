@@ -57,8 +57,8 @@ fn preprocess(src: &str, defs: &[(&str, u32)], out: &mut String) {
         if let Some(cond) = line.strip_prefix("//#if ") {
             let on = match cond.split_whitespace().collect::<Vec<_>>()[..] {
                 [name] => lookup(name) != 0,
-                [name, "==", v] => lookup(name) == v.parse().unwrap(),
-                [name, "!=", v] => lookup(name) != v.parse().unwrap(),
+                [name, "==", v] => lookup(name) == v.parse::<u32>().unwrap(),
+                [name, "!=", v] => lookup(name) != v.parse::<u32>().unwrap(),
                 [name, ">", v] => lookup(name) > v.parse().unwrap(),
                 _ => panic!("bad kernel condition: {cond}"),
             };

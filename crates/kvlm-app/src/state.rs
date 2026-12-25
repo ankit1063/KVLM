@@ -39,6 +39,14 @@ pub struct Turn {
     pub stats: GenStats,
     pub done: bool,
     pub error: Option<String>,
+    /// Set when a looped network answered in place of the model.
+    pub solved: Option<Solved>,
+}
+
+pub struct Solved {
+    pub title: &'static str,
+    pub loops: usize,
+    pub seconds: f64,
 }
 
 impl Turn {
@@ -58,7 +66,11 @@ pub struct App {
     pub temperature: f32,
     pub speculation: Speculation,
     pub kv: KvPrecision,
+    /// Let looped networks answer puzzles.
+    pub solvers: bool,
     pub busy: bool,
+    /// A looped network is at work.
+    pub solving: bool,
     /// Prompt progress until the first token arrives.
     pub prompt: Option<(usize, usize)>,
     pub rounds: VecDeque<Round>,
@@ -85,7 +97,9 @@ impl App {
             temperature: SamplingParams::default().temperature,
             speculation: Speculation::Adaptive,
             kv: KvPrecision::default(),
+            solvers: true,
             busy: false,
+            solving: false,
             prompt: None,
             rounds: VecDeque::new(),
             stats: GenStats::default(),
@@ -149,8 +163,9 @@ impl App {
     }
 
     pub fn submit(&mut self) {
-        let text = self.draft.text.trim().to_owned();
-        if text.is_empty() || self.busy || !self.ready() {
+        // Keep leading spaces: in a maze they are open cells.
+        let text = self.draft.text.trim_end().trim_start_matches(['\r', '\n']).to_owned();
+        if text.trim().is_empty() || self.busy || !self.ready() {
             return;
         }
         self.draft.clear();
@@ -174,6 +189,7 @@ impl App {
             stats: GenStats::default(),
             done: false,
             error: None,
+            solved: None,
         });
         self.busy = true;
         self.prompt = Some((0, 0));
@@ -186,7 +202,7 @@ impl App {
             SamplingParams { temperature: self.temperature, seed, ..SamplingParams::default() }
         };
         let params = GenParams { sampling, speculation: self.speculation, ..GenParams::default() };
-        self.send(Command::Generate { messages, thinking: self.thinking, params });
+        self.send(Command::Generate { messages, thinking: self.thinking, solvers: self.solvers, params });
     }
 
     // ---- engine updates ------------------------------------------------------------------
@@ -221,7 +237,16 @@ impl App {
                 }
                 self.stage = Stage::Broken(e);
             }
-            Update::Prompt { done, total } => self.prompt = Some((done, total)),
+            Update::Solving => self.solving = true,
+            Update::Solved(s) => {
+                self.finish();
+                self.stats = GenStats { memory: self.stats.memory, ..GenStats::default() };
+                if let Some(t) = self.turns.last_mut() {
+                    (t.raw, t.thinking) = (s.markdown, false);
+                    t.solved = Some(Solved { title: s.title, loops: s.loops, seconds: s.seconds });
+                }
+            }
+            Update::Prompt { done, total } => (self.prompt, self.solving) = (Some((done, total)), false),
             Update::Tokens { text, gained, drafted, stats } => {
                 self.prompt = None;
                 if self.rounds.len() == STRIP {
@@ -255,7 +280,7 @@ impl App {
     }
 
     fn finish(&mut self) {
-        (self.busy, self.prompt) = (false, None);
+        (self.busy, self.solving, self.prompt) = (false, false, None);
         if let Some(t) = self.turns.last_mut() {
             t.done = true;
         }

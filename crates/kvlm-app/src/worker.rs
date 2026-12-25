@@ -1,10 +1,11 @@
 //! The engine lives on its own thread. The UI sends [`Command`]s and drains [`Update`]s.
 
 use kvlm_core::{
-    Engine, EngineOptions, Event, GenParams, GenStats, KvPrecision,
+    Engine, EngineOptions, Event, GenParams, GenStats, KvPrecision, StopReason,
     chat::{Message, build_prompt},
     fetch,
     gpu::MemoryUse,
+    looped::{Puzzle, Solution},
     tokenizer::StreamDecoder,
 };
 use std::{
@@ -20,7 +21,8 @@ use std::{
 pub enum Command {
     Download,
     Load(KvPrecision),
-    Generate { messages: Vec<Message>, thinking: bool, params: GenParams },
+    /// `solvers` lets a looped network answer when the last message is a puzzle.
+    Generate { messages: Vec<Message>, thinking: bool, solvers: bool, params: GenParams },
     Reset,
 }
 
@@ -31,6 +33,9 @@ pub enum Update {
     Loading(f32),
     Ready { device: String, drafter: bool, memory: MemoryUse },
     LoadFailed(String),
+    /// A looped network is working on the message.
+    Solving,
+    Solved(Solution),
     Prompt { done: usize, total: usize },
     Tokens { text: String, gained: usize, drafted: bool, stats: GenStats },
     Done(GenStats),
@@ -117,9 +122,22 @@ fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, send: &dyn Fn
                 Err(e) => send(Update::LoadFailed(format!("{e:#}"))),
             }
         }
-        Command::Generate { messages, thinking, params } => {
+        Command::Generate { messages, thinking, solvers, params } => {
             stop.store(false, Ordering::Relaxed);
             let Some(e) = engine else { return send(Update::Failed("the model is not loaded".into())) };
+            let puzzle = messages.last().filter(|_| solvers).and_then(|m| Puzzle::find(&m.content));
+            if let Some(p) = puzzle {
+                send(Update::Solving);
+                match p.solve(&|| !stop.load(Ordering::Relaxed)) {
+                    Ok(s) => return send(Update::Solved(s)),
+                    Err(_) if stop.load(Ordering::Relaxed) => {
+                        let memory = e.gpu().memory();
+                        return send(Update::Done(GenStats { stop: StopReason::Cancelled, memory, ..Default::default() }));
+                    }
+                    // No answer, or one that failed its check: the model replies instead.
+                    Err(_) => {}
+                }
+            }
             send(match generate(e, &messages, thinking, &params, stop, send) {
                 Ok(s) => Update::Done(s),
                 Err(e) => Update::Failed(format!("{e:#}")),

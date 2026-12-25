@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use kvlm_core::{
     Engine, EngineOptions, Event, GenParams, KvPrecision, SamplingParams, Speculation,
     chat::{Message, Role, build_prompt},
-    fetch, gpu,
+    fetch, gpu, looped,
     tokenizer::StreamDecoder,
 };
 use std::io::Write;
@@ -14,6 +14,7 @@ kvlm-cli download                 fetch the model (1.28 GB)
 kvlm-cli devices                  list the GPUs
 kvlm-cli run [options] <message>  answer one message
 kvlm-cli bench [options] <file>   time every prompt in a file, one per line
+kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model needed
 
   --draft adaptive|always|off     DFlash 2 speculative decoding (default: adaptive)
   --kv f16|q8|q4                  conversation cache format (default: q8)
@@ -21,7 +22,8 @@ kvlm-cli bench [options] <file>   time every prompt in a file, one per line
   --max <n>                       longest reply in tokens (run: 4096, bench: 384)
   --runs <n>                      timed runs of each prompt (default: 3)
   --greedy                        always take the likeliest token (bench does)
-  --no-think                      answer without reasoning first";
+  --no-think                      answer without reasoning first
+  --net <name>                    solve: run this network on its raw input format, unchecked";
 
 struct Options {
     draft: Speculation,
@@ -31,6 +33,7 @@ struct Options {
     runs: usize,
     greedy: bool,
     thinking: bool,
+    net: Option<String>,
     rest: Vec<String>,
 }
 
@@ -43,6 +46,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
         runs: 3,
         greedy: false,
         thinking: true,
+        net: None,
         rest: vec![],
     };
     while let Some(a) = args.next() {
@@ -67,6 +71,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--device" => o.device = Some(value()?.parse()?),
             "--max" => o.max = Some(value()?.parse()?),
             "--runs" => o.runs = value()?.parse::<usize>()?.max(1),
+            "--net" => o.net = Some(value()?),
             "--greedy" => o.greedy = true,
             "--no-think" => o.thinking = false,
             _ if a.starts_with("--") => bail!("unknown option {a}"),
@@ -90,6 +95,7 @@ fn main() -> Result<()> {
         }
         "run" if !o.rest.is_empty() => run(&o),
         "bench" if o.rest.len() == 1 => bench(&o),
+        "solve" if o.rest.len() == 1 => solve(&o),
         _ => {
             println!("{HELP}");
             Ok(())
@@ -176,5 +182,22 @@ fn bench(o: &Options) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn solve(o: &Options) -> Result<()> {
+    let arg = &o.rest[0];
+    let input = if std::path::Path::new(arg).is_file() { std::fs::read_to_string(arg)?.replace('\r', "") } else { arg.clone() };
+    if let Some(name) = &o.net {
+        let start = std::time::Instant::now();
+        let r = looped::run(name, input.strip_suffix('\n').unwrap_or(&input), &|| true)?;
+        println!("{}", r.answer);
+        eprintln!("{} loops of {} weights in {:.3} s", r.loops, r.weights, start.elapsed().as_secs_f64());
+        return Ok(());
+    }
+    let puzzle = looped::Puzzle::find(&input).context("this is not a puzzle the bundled networks can solve")?;
+    let s = puzzle.solve(&|| true)?;
+    println!("{}", s.markdown);
+    eprintln!("\n{}: {} loops of {} weights in {:.3} s, answer checked", s.title, s.loops, s.weights, s.seconds);
     Ok(())
 }

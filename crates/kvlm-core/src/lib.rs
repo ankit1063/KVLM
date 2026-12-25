@@ -10,6 +10,8 @@
 //! * [`sampler`]   temperature / top-k / top-p / repetition penalty
 //! * [`engine`]    prefill, decode and DFlash 2 speculative loops, with statistics
 //! * [`chat`]      ChatML prompt building and `<think>` splitting
+//! * [`looped`]    tiny hand-written transformers that solve puzzles exactly
+//! * [`fetch`]     downloads the model files
 
 pub mod fetch;
 pub mod chat;
@@ -17,6 +19,7 @@ pub mod config;
 pub mod engine;
 pub mod gguf;
 pub mod gpu;
+pub mod looped;
 pub mod reference;
 pub mod sampler;
 pub mod tokenizer;
