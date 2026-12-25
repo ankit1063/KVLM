@@ -1,4 +1,4 @@
-//! ChatML prompt building for LFM3 and splitting of `<think>` output.
+//! ChatML prompt building for LFM3, and splitting of its `<think>` output.
 
 use crate::tokenizer::Tokenizer;
 use anyhow::{Context, Result};
@@ -49,4 +49,28 @@ pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Re
     out.extend(tok.encode("assistant\n", false));
     out.extend(tok.encode(if thinking { "<think>" } else { "<think></think>" }, true));
     Ok(out)
+}
+
+/// Split generated text into reasoning and answer. `thinking` tells whether the prompt left
+/// a `<think>` block open. The answer is `None` until the reasoning has ended.
+pub fn split_reply(text: &str, thinking: bool) -> (&str, Option<&str>) {
+    if !thinking {
+        return ("", Some(text.trim_start()));
+    }
+    match text.split_once("</think>") {
+        Some((a, b)) => (a.trim(), Some(b.trim_start())),
+        None => (text.trim(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_reply;
+
+    #[test]
+    fn replies_split_at_the_end_of_reasoning() {
+        assert_eq!(split_reply("hmm", true), ("hmm", None));
+        assert_eq!(split_reply(" hmm\n</think>\n\nYes.", true), ("hmm", Some("Yes.")));
+        assert_eq!(split_reply("Yes.", false), ("", Some("Yes.")));
+    }
 }

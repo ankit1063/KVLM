@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kvlm-core"]
+members = ["crates/kvlm-core", "crates/kvlm-app", "crates/kvlm-cli"]
 
 [workspace.package]
 version = "0.1.0"

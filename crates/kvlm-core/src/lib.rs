@@ -11,6 +11,7 @@
 //! * [`engine`]    prefill, decode and DFlash 2 speculative loops, with statistics
 //! * [`chat`]      ChatML prompt building and `<think>` splitting
 
+pub mod fetch;
 pub mod chat;
 pub mod config;
 pub mod engine;

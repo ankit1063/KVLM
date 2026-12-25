@@ -58,6 +58,7 @@ fn preprocess(src: &str, defs: &[(&str, u32)], out: &mut String) {
             let on = match cond.split_whitespace().collect::<Vec<_>>()[..] {
                 [name] => lookup(name) != 0,
                 [name, "==", v] => lookup(name) == v.parse().unwrap(),
+                [name, "!=", v] => lookup(name) != v.parse().unwrap(),
                 [name, ">", v] => lookup(name) > v.parse().unwrap(),
                 _ => panic!("bad kernel condition: {cond}"),
             };

@@ -1,5 +1,5 @@
 //! Developer tool: compare the GPU's logits with the CPU reference, then profile the kernels.
-//! `cargo run --release --example gpucheck -- model.gguf [draft.gguf] [gpu index]`
+//! `cargo run --release --example gpucheck -- model.gguf [draft.gguf] [gpu index] [f16|q8|q4] [context length]`
 use kvlm_core::{config::ModelConfig, gguf::Gguf, gpu::*, reference, tokenizer::Tokenizer};
 
 fn main() -> anyhow::Result<()> {
@@ -9,10 +9,16 @@ fn main() -> anyhow::Result<()> {
     }
     let gpu = Gpu::new(a.get(2).map(|s| s.parse().unwrap()))?;
     println!("using {} ({}), subgroups {}..{}", gpu.info.name, gpu.info.backend, gpu.info.subgroup_min_size, gpu.info.subgroup_max_size);
+    let kv = match a.get(3).map(String::as_str) {
+        Some("q8") => KvPrecision::Q8,
+        Some("q4") => KvPrecision::Q4,
+        _ => KvPrecision::F16,
+    };
+    let past: usize = a.get(4).map_or(0, |s| s.parse().unwrap());
     let g = Gguf::open(&a[0])?;
     let d = a.get(1).map(Gguf::open).transpose()?;
     let t = std::time::Instant::now();
-    let mut m = GpuModel::load(gpu.clone(), &g, d.as_ref(), KvPrecision::F16, |_| {})?;
+    let mut m = GpuModel::load(gpu.clone(), &g, d.as_ref(), kv, |_| {})?;
     gpu.wait()?;
     println!("loaded in {:.1}s, {:?}", t.elapsed().as_secs_f32(), gpu.memory());
     let tok = Tokenizer::from_gguf(&g)?;
@@ -31,10 +37,11 @@ fn main() -> anyhow::Result<()> {
     for (id, logit) in raw[0].iter().take(8) {
         println!("{id:>7} gpu {logit:>8.4} cpu {:>8.4} {:?}", want[*id as usize], tok.decode(&[*id]));
     }
+    m.reserve(past + 256)?;
     for p in [Pass::Decode, Pass::Speculate, Pass::Prompt { n: 256, sample: false }] {
         if p == Pass::Speculate && !m.has_draft() { continue; }
         let n = if let Pass::Prompt { n, .. } = p { n } else { 1 };
-        m.write_state(StateHead { past: 0, n: n as u32, penalty: 1.0, ..Default::default() }, &vec![5; n]);
+        m.write_state(StateHead { past: past as u32, n: n as u32, penalty: 1.0, ..Default::default() }, &vec![5; n]);
         m.profile(p)?;
         let prof = m.profile(p)?;
         println!("\n{p:?}: {:.2} ms on the GPU", prof.iter().map(|x| x.1).sum::<f64>() / 1000.0);
@@ -44,7 +51,7 @@ fn main() -> anyhow::Result<()> {
         let t = std::time::Instant::now();
         let reps = 20;
         for _ in 0..reps {
-            m.write_state(StateHead { past: 0, n: n as u32, penalty: 1.0, ..Default::default() }, &vec![5; n]);
+            m.write_state(StateHead { past: past as u32, n: n as u32, penalty: 1.0, ..Default::default() }, &vec![5; n]);
             step(&m, p);
         }
         gpu.wait()?;

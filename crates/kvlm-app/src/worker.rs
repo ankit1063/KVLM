@@ -1,0 +1,152 @@
+//! The engine lives on its own thread. The UI sends [`Command`]s and drains [`Update`]s.
+
+use kvlm_core::{
+    Engine, EngineOptions, Event, GenParams, GenStats, KvPrecision,
+    chat::{Message, build_prompt},
+    fetch,
+    gpu::MemoryUse,
+    tokenizer::StreamDecoder,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
+    time::Instant,
+};
+
+pub enum Command {
+    Download,
+    Load(KvPrecision),
+    Generate { messages: Vec<Message>, thinking: bool, params: GenParams },
+    Reset,
+}
+
+pub enum Update {
+    Downloading { done: u64, total: u64, per_second: f64 },
+    DownloadFailed(String),
+    Downloaded,
+    Loading(f32),
+    Ready { device: String, drafter: bool, memory: MemoryUse },
+    LoadFailed(String),
+    Prompt { done: usize, total: usize },
+    Tokens { text: String, gained: usize, drafted: bool, stats: GenStats },
+    Done(GenStats),
+    Failed(String),
+}
+
+/// The UI's end of the engine thread.
+pub struct Link {
+    pub commands: Sender<Command>,
+    pub updates: Receiver<Update>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Link {
+    pub fn send(&self, c: Command) {
+        // Fails only when the thread is gone, which it has reported already.
+        let _ = self.commands.send(c);
+    }
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Link {
+    let (commands, inbox) = channel();
+    let (outbox, updates) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    std::thread::Builder::new()
+        .name("engine".into())
+        .spawn(move || {
+            let send = |u| {
+                let _ = outbox.send(u);
+                wake();
+            };
+            let mut engine = None;
+            for c in inbox {
+                run(c, &mut engine, &stop, &send);
+            }
+        })
+        .expect("the system can start a thread");
+    Link { commands, updates, cancel }
+}
+
+fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, send: &dyn Fn(Update)) {
+    let dir = fetch::models_dir();
+    match c {
+        Command::Download => {
+            stop.store(false, Ordering::Relaxed);
+            let (start, mut first, mut shown) = (Instant::now(), None, Instant::now());
+            let r = fetch::download(&dir, |done, total| {
+                let first = *first.get_or_insert(done);
+                if shown.elapsed().as_millis() > 100 {
+                    shown = Instant::now();
+                    let per_second = (done - first) as f64 / start.elapsed().as_secs_f64();
+                    send(Update::Downloading { done, total, per_second });
+                }
+                !stop.load(Ordering::Relaxed)
+            });
+            send(match r {
+                Ok(()) => Update::Downloaded,
+                Err(e) => Update::DownloadFailed(format!("{e:#}")),
+            });
+        }
+        Command::Load(kv) => {
+            // Free the old model first: both may not fit in GPU memory together.
+            *engine = None;
+            let draft = fetch::DRAFT.present(&dir).then(|| dir.join(fetch::DRAFT.name));
+            let opt = EngineOptions { model: dir.join(fetch::TARGET.name), draft, device: None, kv };
+            match Engine::load(&opt, |p| send(Update::Loading(p))) {
+                Ok(e) => {
+                    let info = &e.gpu().info;
+                    send(Update::Ready { device: format!("{} ({})", info.name, info.backend), drafter: e.has_draft(), memory: e.gpu().memory() });
+                    *engine = Some(e);
+                }
+                Err(e) => send(Update::LoadFailed(format!("{e:#}"))),
+            }
+        }
+        Command::Generate { messages, thinking, params } => {
+            stop.store(false, Ordering::Relaxed);
+            let Some(e) = engine else { return send(Update::Failed("the model is not loaded".into())) };
+            send(match generate(e, &messages, thinking, &params, stop, send) {
+                Ok(s) => Update::Done(s),
+                Err(e) => Update::Failed(format!("{e:#}")),
+            });
+        }
+        Command::Reset => {
+            if let Some(e) = engine {
+                e.reset();
+            }
+        }
+    }
+}
+
+fn generate(
+    e: &mut Engine,
+    messages: &[Message],
+    thinking: bool,
+    params: &GenParams,
+    stop: &AtomicBool,
+    send: &dyn Fn(Update),
+) -> anyhow::Result<GenStats> {
+    let prompt = build_prompt(&e.tokenizer, messages, thinking)?;
+    // The callback cannot borrow the engine's own tokenizer while it generates.
+    let tok = e.tokenizer.clone();
+    let mut decoder = StreamDecoder::default();
+    let mut rounds = 0;
+    e.generate(&prompt, params, |ev| {
+        send(match ev {
+            Event::Prompt { done, total } => Update::Prompt { done, total },
+            Event::Tokens { ids, stats } => {
+                let text = ids.iter().filter(|&&t| t != tok.eos).map(|&t| decoder.push(tok.piece(t))).collect();
+                let drafted = stats.rounds > rounds;
+                rounds = stats.rounds;
+                Update::Tokens { text, gained: ids.len(), drafted, stats: stats.clone() }
+            }
+        });
+        !stop.load(Ordering::Relaxed)
+    })
+}

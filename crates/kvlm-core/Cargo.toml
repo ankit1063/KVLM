@@ -15,3 +15,5 @@ memmap2 = "0.9"
 pollster = "0.4"
 rayon = "1"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"] }
+sha2 = "0.10"
+ureq = "3"

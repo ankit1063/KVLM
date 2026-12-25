@@ -1,0 +1,11 @@
+[package]
+name = "kvlm-cli"
+description = "Command line for the KVLM engine: chat once, benchmark, download the model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+kvlm-core = { path = "../kvlm-core" }

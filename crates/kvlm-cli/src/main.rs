@@ -1,0 +1,180 @@
+//! `kvlm-cli`: the engine without the window.
+
+use anyhow::{Context, Result, bail};
+use kvlm_core::{
+    Engine, EngineOptions, Event, GenParams, KvPrecision, SamplingParams, Speculation,
+    chat::{Message, Role, build_prompt},
+    fetch, gpu,
+    tokenizer::StreamDecoder,
+};
+use std::io::Write;
+
+const HELP: &str = "\
+kvlm-cli download                 fetch the model (1.28 GB)
+kvlm-cli devices                  list the GPUs
+kvlm-cli run [options] <message>  answer one message
+kvlm-cli bench [options] <file>   time every prompt in a file, one per line
+
+  --draft adaptive|always|off     DFlash 2 speculative decoding (default: adaptive)
+  --kv f16|q8|q4                  conversation cache format (default: q8)
+  --device <n>                    GPU number from `devices`
+  --max <n>                       longest reply in tokens (run: 4096, bench: 384)
+  --runs <n>                      timed runs of each prompt (default: 3)
+  --greedy                        always take the likeliest token (bench does)
+  --no-think                      answer without reasoning first";
+
+struct Options {
+    draft: Speculation,
+    kv: KvPrecision,
+    device: Option<usize>,
+    max: Option<usize>,
+    runs: usize,
+    greedy: bool,
+    thinking: bool,
+    rest: Vec<String>,
+}
+
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
+    let mut o = Options {
+        draft: Speculation::Adaptive,
+        kv: KvPrecision::default(),
+        device: None,
+        max: None,
+        runs: 3,
+        greedy: false,
+        thinking: true,
+        rest: vec![],
+    };
+    while let Some(a) = args.next() {
+        let mut value = || args.next().with_context(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--draft" => {
+                o.draft = match value()?.as_str() {
+                    "adaptive" => Speculation::Adaptive,
+                    "always" => Speculation::Always,
+                    "off" => Speculation::Off,
+                    v => bail!("unknown --draft {v}"),
+                }
+            }
+            "--kv" => {
+                o.kv = match value()?.as_str() {
+                    "f16" => KvPrecision::F16,
+                    "q8" => KvPrecision::Q8,
+                    "q4" => KvPrecision::Q4,
+                    v => bail!("unknown --kv {v}"),
+                }
+            }
+            "--device" => o.device = Some(value()?.parse()?),
+            "--max" => o.max = Some(value()?.parse()?),
+            "--runs" => o.runs = value()?.parse::<usize>()?.max(1),
+            "--greedy" => o.greedy = true,
+            "--no-think" => o.thinking = false,
+            _ if a.starts_with("--") => bail!("unknown option {a}"),
+            _ => o.rest.push(a),
+        }
+    }
+    Ok(o)
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_default();
+    let o = parse(args)?;
+    match command.as_str() {
+        "download" => download(),
+        "devices" => {
+            for d in gpu::list_devices() {
+                println!("{}  {} ({}{})", d.index, d.name, d.backend, if d.discrete { ", discrete" } else { "" });
+            }
+            Ok(())
+        }
+        "run" if !o.rest.is_empty() => run(&o),
+        "bench" if o.rest.len() == 1 => bench(&o),
+        _ => {
+            println!("{HELP}");
+            Ok(())
+        }
+    }
+}
+
+fn download() -> Result<()> {
+    let dir = fetch::models_dir();
+    let mut shown = u64::MAX;
+    fetch::download(&dir, |done, total| {
+        if done * 100 / total != shown {
+            shown = done * 100 / total;
+            eprint!("\r{shown}% of {:.2} GB", total as f64 / 1e9);
+        }
+        true
+    })?;
+    eprintln!("\rThe model is in {}", dir.display());
+    Ok(())
+}
+
+fn load(o: &Options) -> Result<Engine> {
+    let dir = fetch::models_dir();
+    if !fetch::TARGET.present(&dir) {
+        bail!("the model is not in {}; run `kvlm-cli download` first", dir.display());
+    }
+    let draft = (o.draft != Speculation::Off && fetch::DRAFT.present(&dir)).then(|| dir.join(fetch::DRAFT.name));
+    Engine::load(&EngineOptions { model: dir.join(fetch::TARGET.name), draft, device: o.device, kv: o.kv }, |_| {})
+}
+
+fn run(o: &Options) -> Result<()> {
+    let mut e = load(o)?;
+    let prompt = build_prompt(&e.tokenizer, &[Message::new(Role::User, o.rest.join(" "))], o.thinking)?;
+    let sampling = if o.greedy { SamplingParams::greedy() } else { SamplingParams::default() };
+    let params = GenParams { sampling, speculation: o.draft, max_tokens: o.max.unwrap_or(4096), ..Default::default() };
+    let tok = e.tokenizer.clone();
+    let mut decoder = StreamDecoder::default();
+    let stats = e.generate(&prompt, &params, |ev| {
+        if let Event::Tokens { ids, .. } = ev {
+            let text: String = ids.iter().filter(|&&t| t != tok.eos).map(|&t| decoder.push(tok.piece(t))).collect();
+            print!("{text}");
+            // A closed pipe means nobody is reading any more.
+            return std::io::stdout().flush().is_ok();
+        }
+        true
+    })?;
+    eprintln!(
+        "\n\n{} tokens at {:.0} tokens/s, prompt of {} at {:.0} tokens/s, {:.2} GB of graphics memory",
+        stats.generated,
+        stats.decode_speed(),
+        stats.prompt_tokens,
+        stats.prompt_speed(),
+        stats.memory.total() as f64 / 1e9
+    );
+    Ok(())
+}
+
+/// Tab-separated results, one line per run, so that a script can read them.
+fn bench(o: &Options) -> Result<()> {
+    let prompts = std::fs::read_to_string(&o.rest[0]).with_context(|| format!("cannot read {}", o.rest[0]))?;
+    let mut e = load(o)?;
+    let params = GenParams {
+        sampling: SamplingParams::greedy(),
+        speculation: o.draft,
+        max_tokens: o.max.unwrap_or(384),
+        ..Default::default()
+    };
+    // Let the GPU reach its working clock and compile every shader before timing.
+    let warm = build_prompt(&e.tokenizer, &[Message::new(Role::User, "Count from one to fifty.")], true)?;
+    e.generate(&warm, &params, |_| true)?;
+    println!("prompt\trun\tprompt_tokens\tprompt_seconds\tgenerated\tdecode_seconds\ttokens_per_round");
+    for (i, p) in prompts.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let ids = build_prompt(&e.tokenizer, &[Message::new(Role::User, p)], o.thinking)?;
+        for run in 0..o.runs {
+            e.reset();
+            let s = e.generate(&ids, &params, |_| true)?;
+            println!(
+                "{i}\t{run}\t{}\t{:.5}\t{}\t{:.5}\t{:.2}",
+                s.prompt_tokens,
+                s.prompt_seconds,
+                s.generated,
+                s.decode_seconds,
+                s.tokens_per_round()
+            );
+        }
+    }
+    Ok(())
+}

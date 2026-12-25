@@ -103,10 +103,55 @@ struct Op {
     dims: Dims,
     /// Matrix products come in three shapes, chosen by batch size.
     shapes: Vec<Shape>,
+    /// Set for attention only, which then has no `shapes`.
+    scan: Option<Scan>,
+}
+
+/// The shapes of an attention op. See attention.wgsl.
+struct Scan {
+    /// One token, split into stretches.
+    one: Stage,
+    /// Up to `TILE` tokens, split into stretches.
+    few: Stage,
+    /// `TILE` tokens per workgroup, each reading the whole context.
+    many: Stage,
+    combine_split: Stage,
+    combine_whole: Stage,
+    heads: u32,
+    window: u32,
+    slots: u32,
+}
+
+impl Scan {
+    fn record(&self, pass: &mut wgpu::ComputePass, t: u32, reach: u32) {
+        let (scan, combine, n) = if t > TILE {
+            (&self.many, &self.combine_whole, 1)
+        } else {
+            let n = parts(reach, self.window, self.slots);
+            (if t == 1 { &self.one } else { &self.few }, &self.combine_split, n)
+        };
+        scan.dispatch(pass, t.div_ceil(TILE), self.heads, n);
+        combine.dispatch(pass, t, self.heads, 1);
+    }
+}
+
+/// The most stretches a split scan has.
+const MAX_PARTS: u32 = 32;
+
+/// How many stretches cover what a token may look at. `reach` is an upper bound for the length
+/// of the context. Has to agree with `stretch` and `origin` in attention.wgsl.
+fn parts(reach: u32, window: u32, slots: u32) -> u32 {
+    let stretch = (slots.div_ceil(2048) * 64).max(256);
+    let n = if reach <= window { reach.div_ceil(stretch) } else { (window + TILE).div_ceil(stretch) + 1 };
+    n.clamp(1, MAX_PARTS)
 }
 
 impl Op {
-    fn record(&self, pass: &mut wgpu::ComputePass, t: u32) {
+    /// `reach` is an upper bound for the context length, this batch included.
+    fn record(&self, pass: &mut wgpu::ComputePass, t: u32, reach: u32) {
+        if let Some(scan) = &self.scan {
+            return scan.record(pass, t, reach);
+        }
         let v = self.shapes.iter().find(|v| t <= v.max_batch).expect("the last shape takes any batch");
         let (x, y) = match self.dims {
             Dims::Groups(g) => (g.div_ceil(v.shared), t.div_ceil(v.tile)),
@@ -114,10 +159,15 @@ impl Op {
             Dims::ByTokens(n) => (n, t),
             Dims::Fixed(n) => (n, 1),
         };
-        let stage = &v.stage;
-        pass.set_pipeline(&stage.pipeline);
-        pass.set_bind_group(0, &stage.bind, &[]);
-        pass.dispatch_workgroups(x, y, 1);
+        v.stage.dispatch(pass, x, y, 1);
+    }
+}
+
+impl Stage {
+    fn dispatch(&self, pass: &mut wgpu::ComputePass, x: u32, y: u32, z: u32) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.dispatch_workgroups(x, y, z);
     }
 }
 
@@ -140,6 +190,8 @@ struct Scratch {
     out: Buf,
     steps: Buf,
     cand: Buf,
+    /// Partial sums of split attention scans.
+    parts: Buf,
     rope: Buf,
 }
 
@@ -226,6 +278,8 @@ pub struct GpuModel {
     caches: Vec<Result<Cache, Buf>>,
     draft_caches: Vec<Cache>,
     capacity: usize,
+    /// The most tokens the cache can hold when the next step has run; see `reserve`.
+    reach: usize,
     graph: Graph,
     checkpoint: Vec<(Buf, Buf)>,
     ts: Option<Profiler>,
@@ -311,6 +365,7 @@ impl GpuModel {
         // Batched products round the row count up to a whole tile.
         let rows = rows.next_multiple_of(TILE as u64);
         let vocab = head.groups as u64 * 32;
+        let most_heads = cfg.attn.heads.max(draft.as_ref().map_or(0, |d| d.cfg.attn.heads)) as u64;
         let sc = |label: &str, bytes: u64| gpu.storage(MemKind::Scratch, label, bytes);
         let mut rope = Vec::with_capacity(3 * 1280 * 128);
         let factors = g.tensor_f32("rope_freqs.weight")?;
@@ -331,6 +386,7 @@ impl GpuModel {
             out: sc("output", OUT_RING as u64 * 4),
             steps: sc("step sizes", OUT_RING as u64 * 4),
             cand: sc("candidates", rows * TOP_K as u64 * 8),
+            parts: sc("attention parts", (MAX_PARTS * TILE * 66 * 16) as u64 * most_heads),
             rope: gpu.upload(MemKind::Scratch, "rotary table", bytemuck::cast_slice(&rope)),
         };
         let mut m = Self {
@@ -345,6 +401,7 @@ impl GpuModel {
             caches: vec![],
             draft_caches: vec![],
             capacity: 0,
+            reach: 0,
             graph: Graph::default(),
             checkpoint: vec![],
             ts: None,
@@ -368,7 +425,9 @@ impl GpuModel {
     }
 
     /// Make room for `tokens` positions. Grows by doubling and keeps the cached content.
+    /// Steps recorded after this may not go past `tokens`.
     pub fn reserve(&mut self, tokens: usize) -> Result<()> {
+        self.reach = tokens;
         if tokens <= self.capacity {
             return Ok(());
         }
@@ -479,7 +538,7 @@ impl GpuModel {
             make(TILE, TILE, if n >= 256 { 4 } else { 2 }, parts),
             make(u32::MAX, TILE, 4, 2),
         ];
-        Op { label, dims: Dims::Groups(n), shapes }
+        Op { label, dims: Dims::Groups(n), shapes, scan: None }
     }
 
     fn norm(&self, y: Option<(u32, Option<&Buf>)>, h: &Buf, pre: &Buf, xf: Option<&Buf>, eps: f32) -> Op {
@@ -502,6 +561,7 @@ impl GpuModel {
         Op {
             label: "norm",
             dims: Dims::TokensBy(1),
+            scan: None,
             shapes: single(self.stage(Kernel::Norm, &defs, &params, &bufs)),
         }
     }
@@ -512,6 +572,7 @@ impl GpuModel {
         Op {
             label: "swiglu",
             dims: Dims::ByTokens(ffn.div_ceil(2048) as u32),
+            scan: None,
             shapes: single(self.stage(
                 Kernel::SwiGlu,
                 &[],
@@ -529,6 +590,7 @@ impl GpuModel {
         Op {
             label: "rope+kv",
             dims: Dims::TokensBy(heads + kv_heads),
+            scan: None,
             shapes: single(self.stage(
                 Kernel::Heads,
                 &[("KV_BITS", self.kv.bits()), ("KV_LEVELS_F", levels.to_bits()), ("EPS_F", eps.to_bits())],
@@ -540,25 +602,44 @@ impl GpuModel {
 
     fn attention(&self, c: &Cache, heads: u32, kv_heads: u32, window: u32, gate: Option<(u32, u32)>, block: u32) -> Op {
         let s = &self.s;
-        let mut bufs = vec![(1, &s.q), (2, &c.k), (3, &c.v), (4, &s.state), (5, &s.xq), (6, &s.xs)];
-        if gate.is_some() {
-            bufs.push((7, &s.y));
-        }
         let (y_stride, gate_offset) = gate.unwrap_or_default();
-        Op {
-            label: "attention",
-            dims: Dims::TokensBy(heads),
-            shapes: single(self.stage(
+        let stage = |combine: bool, split: bool, tokens: u32| {
+            let mut bufs = vec![(4, &s.state), (8, &s.parts)];
+            if combine {
+                bufs.extend([(5, &s.xq), (6, &s.xs)]);
+                bufs.extend(gate.map(|_| (7, &s.y)));
+            } else {
+                bufs.extend([(1, &s.q), (2, &c.k), (3, &c.v)]);
+            }
+            self.stage(
                 Kernel::Attention,
                 &[
                     ("KV_BITS", self.kv.bits()),
                     ("GATE", gate.is_some() as u32),
                     ("CAUSAL", (block == 0) as u32),
                     ("BLOCK", block),
+                    ("COMBINE", combine as u32),
+                    ("SPLIT", split as u32),
+                    ("TOKENS", tokens),
                 ],
                 &[heads, kv_heads, c.slots as u32, window, heads * 4, y_stride, gate_offset, 0],
                 &bufs,
-            )),
+            )
+        };
+        Op {
+            label: "attention",
+            dims: Dims::TokensBy(heads),
+            shapes: vec![],
+            scan: Some(Scan {
+                one: stage(false, true, 1),
+                few: stage(false, true, TILE),
+                many: stage(false, false, TILE),
+                combine_split: stage(true, true, 1),
+                combine_whole: stage(true, false, 1),
+                heads,
+                window,
+                slots: c.slots as u32,
+            }),
         }
     }
 
@@ -577,6 +658,7 @@ impl GpuModel {
         let embed = |draft: Option<u32>| Op {
             label: "embed",
             dims: Dims::TokensBy(1),
+            scan: None,
             shapes: single(self.stage(
                 Kernel::Embed,
                 &[("DRAFT", draft.is_some() as u32)],
@@ -593,6 +675,7 @@ impl GpuModel {
                 Err(ring) => g.target.push(Op {
                     label: "conv",
                     dims: Dims::TokensBy(1),
+                    scan: None,
                     shapes: single(self.stage(
                         Kernel::Conv,
                         &[("TAPS", c.conv_kernel as u32)],
@@ -624,6 +707,7 @@ impl GpuModel {
                     let op = Op {
                         label: "capture",
                         dims: Dims::TokensBy(1),
+                        scan: None,
                         shapes: single(self.stage(
                             Kernel::Capture,
                             &[],
@@ -641,6 +725,7 @@ impl GpuModel {
         let final_norm = |rows: u32| Op {
             label: "out norm",
             dims: Dims::Fixed(rows),
+            scan: None,
             shapes: single(self.stage(
                 Kernel::Norm,
                 &[("ADD", 1), ("POST", 1), ("OUTF", 0), ("LAST", 1), ("EPS_F", c.norm_eps.to_bits())],
@@ -655,6 +740,7 @@ impl GpuModel {
         let accept = |rows: u32| Op {
             label: "accept",
             dims: Dims::Fixed(1),
+            scan: None,
             shapes: single(self.stage(
                 Kernel::Accept,
                 &[("ROWS", rows), ("OUT_RING", OUT_RING as u32)],
@@ -665,6 +751,7 @@ impl GpuModel {
         let topk = |k: u32| Op {
             label: "top-k",
             dims: Dims::TokensBy(1),
+            scan: None,
             shapes: single(self.stage(
                 Kernel::TopK,
                 &[("TOPK", k)],
@@ -703,6 +790,7 @@ impl GpuModel {
                 Op {
                     label: "draft conv",
                     dims: Dims::TokensBy(1),
+                    scan: None,
                     shapes: single(self.stage(
                         Kernel::DynConv,
                         &[("SIDE", side), ("EPS_F", eps.to_bits())],
@@ -736,6 +824,7 @@ impl GpuModel {
             g.draft.push(Op {
                 label: "select",
                 dims: Dims::Fixed(block - 1),
+                scan: None,
                 shapes: single(self.stage(
                     Kernel::Select,
                     &[],
@@ -746,6 +835,7 @@ impl GpuModel {
             g.draft.push(Op {
                 label: "walk",
                 dims: Dims::Fixed(1),
+                scan: None,
                 shapes: single(self.stage(
                     Kernel::Walk,
                     &[("BLOCK", block)],
@@ -805,7 +895,7 @@ impl GpuModel {
         }
         let mut pass = enc.begin_compute_pass(&Default::default());
         for (i, (op, t)) in seq.iter().enumerate() {
-            op.record(&mut pass, *t);
+            op.record(&mut pass, *t, self.reach as u32);
             if let Some(ts) = &self.ts {
                 ts.mark(&mut pass, i, op.label);
             }

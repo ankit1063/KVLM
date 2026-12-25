@@ -105,7 +105,7 @@ pub enum Event<'a> {
 }
 
 pub struct Engine {
-    pub tokenizer: Tokenizer,
+    pub tokenizer: Arc<Tokenizer>,
     model: GpuModel,
     /// Tokens whose cache entries are valid, and the furthest position ever written.
     cached: Vec<u32>,
@@ -122,7 +122,7 @@ impl Engine {
     pub fn load(opt: &EngineOptions, progress: impl FnMut(f32)) -> Result<Self> {
         let g = Gguf::open(&opt.model)?;
         let d = opt.draft.as_ref().map(Gguf::open).transpose()?;
-        let tokenizer = Tokenizer::from_gguf(&g)?;
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&g)?);
         let gpu = Gpu::new(opt.device)?;
         let model = GpuModel::load(gpu, &g, d.as_ref(), opt.kv, progress)?;
         model.gpu.wait()?;

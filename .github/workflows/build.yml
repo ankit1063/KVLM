@@ -1,0 +1,89 @@
+name: Build
+
+# Every push builds and tests; a tag such as v0.1.0 also publishes the downloads.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUNE_REV: fe9b5cfd5409a32d66958d3ecad4645197ae2c75
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64, format: win-zip }
+          - { os: macos-15, name: macos-arm64, format: dmg }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --release --locked -p kvlm-core --lib
+      - run: cargo build --release --locked -p kvlm-app -p kvlm-cli
+      - name: Install Rune's packaging tool
+        run: command -v rune || cargo install --git https://github.com/anomalyco/rune --rev "$RUNE_REV" rune-cli --locked
+      - name: Package the app
+        run: |
+          bin=target/release/kvlm; [ "$RUNNER_OS" = Windows ] && bin+=.exe
+          sign=(); [ "$RUNNER_OS" = macOS ] && sign=(--sign-identity -)
+          rune bundle -p kvlm-app --bin-path "$bin" --format ${{ matrix.format }} --resource LICENSE --out-dir dist "${sign[@]}"
+          mkdir -p out
+          cp dist/*.zip dist/*.dmg out/ 2>/dev/null || true
+          cli=target/release/kvlm-cli; [ "$RUNNER_OS" = Windows ] && cli+=.exe
+          cp "$cli" "out/kvlm-cli-${{ matrix.name }}$([ "$RUNNER_OS" = Windows ] && echo .exe)"
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  # Runs the real model on an Apple silicon runner: drafting must not change a greedy reply.
+  apple-silicon:
+    needs: package
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: macos-arm64 }
+      - run: |
+          mv kvlm-cli-macos-arm64 kvlm-cli && chmod +x kvlm-cli
+          ./kvlm-cli devices
+          ./kvlm-cli download
+      - name: Compare plain and speculative replies
+        run: |
+          ask() { ./kvlm-cli run --greedy --max 200 --draft "$1" "Write a Python function that checks whether a number is prime."; }
+          ask off > plain.txt
+          ask always > drafted.txt
+          cat plain.txt
+          diff plain.txt drafted.txt && echo "The replies are identical."
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "KVLM $GITHUB_REF_NAME" --notes "See the README for how to install and what was tested."
