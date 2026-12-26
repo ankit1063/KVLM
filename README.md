@@ -4,7 +4,7 @@ A small, fast engine for running a language model on your own GPU, with a deskto
 
 ![A finished reply, with the engine panel on the right](docs/images/chat-light.png)
 
-Its default model is [LFM3 1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) by LiquidAI in 4-bit form, together with its DFlash 2 drafter. It also runs Qwen3 and Gemma 3 models that you already have in Ollama. KVLM does not wrap another engine: file loading, tokenizer, kernels, cache and decoding loop are all in this repository.
+Its default model is [LFM3 1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) by LiquidAI in 4-bit form, together with its DFlash 2 drafter. It also runs Qwen3 and Gemma 3 models that you already have in Ollama, Muse Glimmer 1.5 30B split between the graphics card and the processor, and LoopRes. KVLM does not wrap another engine: file loading, tokenizer, kernels, cache and decoding loop are all in this repository.
 
 ## Download
 
@@ -29,41 +29,79 @@ The downloads are not signed with a paid developer certificate, so both systems 
 - **Graphics memory**, split into model, drafter, conversation cache, short-term state and working space.
 - **Puzzle answers** from small exact networks, described below.
 - **The model's reasoning**, live, folded away once the answer starts.
+- **What it remembers** from earlier chats, with buttons to delete facts or switch the memory off.
 - **Settings** for thinking, drafting, puzzle networks, cache precision and temperature.
 
 ![The model thinking, dark theme](docs/images/thinking-dark.png)
 
 ## Benchmarks
 
-Measured on 26 December 2026 against Ollama 0.40.24, with the same model file, the same drafter and the same prompts, on a laptop with an NVIDIA RTX 4070 (8 GB), an Intel i7-14700HX and Windows 11. Decoding is greedy, replies are up to 384 tokens long, and KVLM uses its default 8-bit cache.
+Measured on 26 December 2026 against Ollama 0.40.24 and the llama.cpp server that comes with it (CUDA), on a laptop with an NVIDIA RTX 4070 (8 GB, driver 621.47), an Intel i7-14700HX and Windows 11. All three read the same model files. Decoding is greedy, KVLM uses its default 8-bit cache, and every program works for ten seconds before it is measured. Bold is the best of a row. These are interim numbers: a larger run, with more programs, will replace them.
 
-**Writing speed**, in tokens per second. Higher is better.
+**Writing with speculative decoding**, tokens per second over 40 different questions, replies of up to 256 tokens.
 
-| | KVLM | Ollama | Difference |
-| --- | --- | --- | --- |
-| Short prompts, DFlash 2 | **320** | 259 | +24% |
-| Short prompts, no drafting | **198** | 177 | +12% |
-| Prompts of 2,100 to 2,500 tokens, DFlash 2 | **485** | 446 | +9% |
-| Prompts of 2,100 to 2,500 tokens, no drafting | **197** | 183 | +8% |
+| Model | KVLM | Ollama | llama.cpp |
+|---|---:|---:|---:|
+| LFM3 1.7B | **376** | 270 | 246 |
+| Qwen3 1.7B | 162 | **163** | **163** |
+| Gemma 3 1B | 205 | **208** | **208** |
+| Qwen3 4B | **117** | 83 | 82 |
+| Gemma 3 4B | **81** | **81** | **81** |
+| Qwen3 8B | **126** | 47 | 47 |
 
-**Reading speed** for prompts of 2,100 to 2,500 tokens, in tokens per second.
+LFM3 has the same DFlash 2 drafter in all three programs. For Qwen3 4B (DFlash 2) and Qwen3 8B (DSpine) only KVLM used a drafter; the others ran those models as Ollama installs them, without one. Qwen3 1.7B and both Gemma models have no drafter anywhere, and KVLM only guesses by copying earlier text.
 
-| | KVLM | Ollama |
-| --- | --- | --- |
-| No drafting | 5,892 | **12,076** |
-| DFlash 2 | 5,543 | **11,035** |
+**Writing without any guessing**, the same 40 questions.
+
+| Model | KVLM | Ollama | llama.cpp |
+|---|---:|---:|---:|
+| LFM3 1.7B | **200** | 189 | 174 |
+| Qwen3 1.7B | 162 | 165 | **166** |
+| Gemma 3 1B | **211** | 209 | 209 |
+| Qwen3 4B | 78 | **83** | 82 |
+| Gemma 3 4B | **82** | 81 | 81 |
+| Qwen3 8B | 46 | **47** | **47** |
+
+**Reading long prompts**, tokens per second, three prompts of about 2,100 to 2,500 tokens, median of three runs.
+
+| Model | KVLM | Ollama | llama.cpp |
+|---|---:|---:|---:|
+| LFM3 1.7B | **16,382** | 8,981 | 11,114 |
+| Qwen3 1.7B | 12,439 | 10,261 | **13,582** |
+| Gemma 3 1B | **18,657** | 12,147 | 14,174 |
+| Qwen3 4B | 5,158 | 5,129 | **5,514** |
+| Gemma 3 4B | **5,915** | 4,311 | 4,619 |
+| Qwen3 8B | 2,871 | 2,803 | **2,994** |
+
+**Time to the first token** for a short question, in milliseconds, median of 40 questions. Lower is better.
+
+| Model | KVLM | Ollama | llama.cpp |
+|---|---:|---:|---:|
+| LFM3 1.7B | **7.9** | 18.7 | 21.9 |
+| Qwen3 1.7B | **10.1** | **10.1** | 10.2 |
+| Gemma 3 1B | **6.8** | 17.1 | 29.5 |
+| Qwen3 4B | 18.5 | 17.3 | **17.2** |
+| Gemma 3 4B | **15.8** | 29.9 | 42.1 |
+| Qwen3 8B | 29.8 | 29.2 | **27.8** |
+
+**A model larger than the graphics memory.** Muse Glimmer 1.5 30B in 4 bits (15.7 GB) with its DFlash 2 drafter, on the 8 GB card, with part of the model on the processor:
+
+| | KVLM | llama.cpp, best setting found |
+|---|---:|---:|
+| Writing, 6 prompts, tokens per second | **8.8** | 6.6 |
+| Reading a prompt of 6,218 tokens, tokens per second | **718** | 277 |
+
+**neuralsplice.** On Windows its front door only passes requests on. With Qwen3 1.7B on three editing tasks, one run each, llama.cpp wrote 161 tokens per second alone and 158 behind the door. Its fast part needs a specially built llama.cpp, which was not tested. llama.cpp's own option for the same idea, `ngram-simple`, reached 462 and KVLM 437. On the two tasks with replies of equal length the two were level; on the third both replies were broken code of different lengths.
 
 What to know about these numbers:
 
-- Ollama reads long prompts about twice as fast. For 2,500 tokens that is 0.2 seconds against 0.4.
-- Ollama drafts 4 tokens at a time by default and reached 244 tokens per second that way. The table uses 15, its best setting.
-- Drafting helps most where text is predictable. Over the eight short prompts KVLM ranged from 176 to 630 tokens per second, and on one of them, explaining why the sky is blue, Ollama was faster (220 against 176).
-- The sample is small: eight short prompts, run at least twice each, and three long ones, run once each. Treat differences below about 10% as close to a tie.
-- Speeds are totals over all prompts, using each engine's own timing. The laptop was in normal use with a file sync running. In an earlier run of a previous build, with less going on, both engines were faster: 369 against 302 with DFlash 2.
-- These runs were made before copied drafts (below) were added. They leave ordinary replies about as fast as before.
-- This compares KVLM with Ollama only. Other engines were not measured.
+- KVLM wins clearly with LFM3, and in reading with LFM3 and Gemma 3. Its lead with Qwen3 4B and 8B comes from the drafter, which the others did not have. With Qwen3 1.7B, and with Gemma 3 on short questions, writing speed is a tie. Treat differences below about 5% as one.
+- KVLM is behind in some rows. [LIMITATIONS.md](LIMITATIONS.md) lists them.
+- Drafting helps most where text is predictable. On short maths and code questions Qwen3 8B reached 317 tokens per second with its drafter, on general ones 90, and 46 without.
+- The 40 questions were run once each. The writing and reading tables were measured shortly before the last speed fix for short questions, which the last table includes.
+- KVLM asks Windows for full speed when it runs in the background. The other programs do not, which may cost them a little.
 
-Run it yourself with [`bench/bench.py`](bench/bench.py), which also explains how to set up the Ollama models.
+Run it yourself with [`bench/bench.py`](bench/bench.py), which also explains how to set up the other programs.
 
 ## How it works
 
@@ -84,7 +122,19 @@ Speed on the RTX 4070 in tokens per second, best of three runs, replies of up to
 
 **Integer kernels.** Activations are quantised to 8 bits in blocks that line up with the weight blocks, so matrix products use the GPU's packed dot product. Weights are interleaved over 32 rows. The attention kernel never stores a score matrix: it folds the softmax into its scan of the context, and up to 16 tokens share every key they read.
 
-**One-pass attention on NVIDIA's matrix units.** When a GPU offers cooperative matrices that work across a whole workgroup, KVLM reads prompts with them: one workgroup takes 64 tokens by 64 positions of a head. How the keys and values are loaded matters most. The usual load goes through the GPU's small shared memory, which limits how many groups run at once; a load by tensor layout does not. For Qwen3 4B this cut attention from 19 to 13 ms per 256 tokens at 2,048 tokens of context. Other GPUs use the integer kernels.
+**Matrix units.** On NVIDIA cards KVLM multiplies matrices on the tensor cores through Vulkan's cooperative matrices. The weights are packed so that each of the 32 lanes of a subgroup reads just the elements it holds, and nothing passes through shared memory. A block of 256 prompt tokens now takes 18 to 37% less time than with the tile layout used before. Attention over the prompt uses matrix units that work across a whole workgroup. Other GPUs use the integer kernels.
+
+**A self-test for each card.** The first time a model runs, KVLM times its kernels for a few seconds and remembers the fastest set for this card and driver in `.kvlm/kernels.json`.
+
+**Word choice on the GPU.** Sampling with temperature, top-k, top-p and repetition penalty also runs on the GPU, so those steps can be queued like greedy ones. With the same seed, text with and without drafting is identical.
+
+**Drafters for other models.** `kvlm-cli convert` turns published DFlash 2 and [DSpine](https://github.com/Tencent/DSpine) drafters into small GGUF files. KVLM picks the best path through a draft, and checks only as much of it as pays off.
+
+**Models larger than the graphics memory.** The first layers run on the processor and the rest on the card. Long prompts are read by the card alone, layer by layer.
+
+**Loops.** [LoopRes](https://github.com/ankit1063/LoopRes) models run their middle layers several times with the same weights. KVLM runs LoopRes Qwen3 1.7B at 92 tokens per second, against 157 for plain Qwen3 1.7B. Whether its answers are better was not measured.
+
+**Memory between chats.** After a reply, the model notes lasting facts that you state about yourself, such as your home or diet. When a new question fits one, KVLM puts it behind the question. Questions that fit nothing stay unchanged. The facts are in `.kvlm/memory.json`, unencrypted, at most 128 KB. The app shows them, deletes them and can switch the memory off. The idea comes from [MemKernel](https://github.com/flufy3d/MemKernel).
 
 **Reading while you type.** Paste a long text into the app and the model starts to read it at once, one block of 256 tokens at a time, while you write your question. Only the part that further typing cannot change is read. Sending the message interrupts it after the current block, and whatever was read stays in the cache. If you wait until it is done, the first token comes almost at once. Measured once per model on the RTX 4070 with about 3,500 tokens:
 
@@ -208,7 +258,7 @@ cargo test --release -p kvlm-core --lib
 | `crates/kvlm-cli` | The command line tool |
 | `bench` | The benchmark script and its prompts |
 
-Developer tools check the engine. `gpucheck` compares the GPU's logits with a plain CPU implementation and times every kernel. `lookup` measures what copied drafts gain. `selftest` checks that speculative and plain decoding agree, that follow-up messages reuse the cache correctly, and how much each cache format loses.
+`examples/memlab` shows what a model would remember. Other developer tools check the engine. `gpucheck` compares the GPU's logits with a plain CPU implementation and times every kernel. `lookup` measures what copied drafts gain. `selftest` checks that speculative and plain decoding agree, that follow-up messages reuse the cache correctly, and how much each cache format loses.
 
 ## Long prompts on disk
 
@@ -224,7 +274,7 @@ SN560 NVMe drive, after a restart and with the file no longer in Windows' memory
 | Gemma 3 4B | 4,190 tokens | 878 ms | 98 ms | 102 ms |
 
 The times are to the first token, one run each. The reply is the same, token for token, as with the
-cache still in memory (`examples/disk.rs`). A new text is not read any faster.
+cache still in memory (`examples/disk.rs`). A new text is not read any faster. Four threads read the file ahead of the GPU, which raised the speed on this drive from 2.5 to 3.5 GB/s.
 
 **The files contain the text of your prompts, unencrypted.** They take up to 4 GB in all, and the
 ones not used for longest are deleted first. Delete the folder to remove them. `--no-disk` turns
@@ -232,11 +282,7 @@ this off in the command line tool and the server; the app has no switch for it y
 
 ## Limits
 
-- Tested models are LFM3 1.7B, Qwen3 (1.7B, 4B, 8B) and Gemma 3 (1B, 4B). There is code for Llama and Mistral files, but it has never been run on one. Models must fit in graphics memory.
-- Only LFM3 has a drafter. The other models draft only by copying earlier text.
-- With Qwen3 1.7B the 4-bit cache loses much quality (KL divergence 0.31). Keep the default 8 bits there.
-- The server is part of the command line tool, not of the app.
-- One conversation at a time. Chats are not saved when you close the app.
+[LIMITATIONS.md](LIMITATIONS.md) says where KVLM is slower than others, what is missing and what was never tested.
 
 ## Credits
 
@@ -248,6 +294,13 @@ this off in the command line tool and the server; the app has no switch for it y
 - [Ollama](https://github.com/ollama/ollama) (MIT), whose API the server follows. The server's code is our own.
 - [QuaRot](https://arxiv.org/abs/2404.00456), for rotating values before low-bit quantisation.
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), which defines the GGUF format, served as a reference for correct output, and showed which matrix shapes and tensor loads work well on NVIDIA GPUs. No code was copied.
+- [LoopRes](https://github.com/ankit1063/LoopRes) (MIT), for the looped model and its reference code.
+- [MemKernel](https://github.com/flufy3d/MemKernel) (MIT), for the memory between chats.
+- [DSpine](https://github.com/Tencent/DSpine) (Apache-2.0), for its drafters and how to run them.
+- [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) (MIT), for issuing storage reads long before their use. No code was copied.
+- [chonk.cpp](https://github.com/V3sr/chonk.cpp) (MIT) and [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) (Apache-2.0), for ideas on drafting and on splitting large models.
+- [Magnitude](https://github.com/magnitudedev/magnitude) (Apache-2.0), for tuning kernels on the user's own card.
+- [openset-llm](https://github.com/opensetlabs/openset-llm) (MIT), for ideas.
 - [Rune](https://github.com/anomalyco/rune), the UI framework.
 
 KVLM's own code is under the [MIT License](LICENSE).
