@@ -98,7 +98,7 @@ impl GpuModel {
         let mut visits = self.visits.take().expect("checked before");
         let n = h.len() / self.cfg.hidden;
         assert!(n <= VISIT_TOKENS);
-        self.gpu.queue.write_buffer(visits.long.raw(), 0, bytemuck::cast_slice(h));
+        self.gpu.write(&visits.long, 0, bytemuck::cast_slice(h));
         let mut finished = true;
         for il in 0..self.first {
             finished = go_on(il);
@@ -113,7 +113,7 @@ impl GpuModel {
             for start in (0..n).step_by(MAX_BATCH) {
                 let size = MAX_BATCH.min(n - start);
                 let head = StateHead { past: (past + start) as u32, n: size as u32, penalty: 1.0, ..Default::default() };
-                self.gpu.queue.write_buffer(self.s.state.raw(), 0, bytemuck::bytes_of(&head));
+                self.gpu.write(&self.s.state, 0, bytemuck::bytes_of(&head));
                 let mut enc = self.gpu.device.create_command_encoder(&Default::default());
                 let (at, bytes) = ((start * self.cfg.hidden * 4) as u64, (size * self.cfg.hidden * 4) as u64);
                 enc.copy_buffer_to_buffer(visits.long.raw(), at, self.s.h.raw(), 0, bytes);
@@ -242,7 +242,7 @@ impl GpuModel {
         assert!(guest == 0 || host.caches[il].slots == c.slots);
         let [k, v] = host.export_cache(il, slots, self.kv.bits());
         for (buf, data) in [(&c.k, k), (&c.v, v)] {
-            self.gpu.queue.write_buffer(buf.raw(), 0, &data);
+            self.gpu.write(buf, 0, &data);
         }
     }
 

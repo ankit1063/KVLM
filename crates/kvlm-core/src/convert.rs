@@ -291,8 +291,8 @@ pub fn drafter(from: &Path, to: &Path, model: &Gguf) -> Result<()> {
     w.uint(&key("block_size"), uint(&c, "block_size")?);
     let ids = if dspine { &own["target_layer_ids"] } else { &c["aux_hidden_state_layer_ids"] };
     let ids = ids.as_array().context("config.json does not say which layers the drafter looks at")?;
-    // The file counts outputs of layers, KVLM and GGUF files inputs.
-    let ids: Vec<usize> = ids.iter().filter_map(|v| v.as_u64()).map(|v| v as usize + 1).collect();
+    // DSpine counts outputs of layers. The speculators count inputs, like KVLM and GGUF files.
+    let ids: Vec<usize> = ids.iter().filter_map(|v| v.as_u64()).map(|v| v as usize + dspine as usize).collect();
     w.uints(&key("target_layers"), &ids);
     w.uint("tokenizer.ggml.mask_token_id", uint(if dspine { own } else { &c }, "mask_token_id")?);
 

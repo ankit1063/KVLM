@@ -14,8 +14,10 @@ mod wide;
 pub(crate) use model::{CONTEXT_LIMIT, SHORTEST_COPY, SHORTEST_COPY_ALONE, VISIT_TOKENS};
 pub use model::{GpuModel, KvPrecision, MAX_BATCH, OUT_RING, Pass, StateHead, TOP_K};
 
+use crate::cpu::matrix::Shared;
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
+use upload::Upload;
 use wgpu::util::DeviceExt;
 
 /// What a GPU buffer is for. Drives the memory panel in the app.
@@ -74,6 +76,8 @@ pub struct Gpu {
     /// Whether all products use matmul_lanes.wgsl, and the weights are packed for it.
     pub lanes: bool,
     pipelines: Mutex<HashMap<String, Arc<wgpu::ComputePipeline>>>,
+    /// For small writes, the one used last first.
+    writes: Mutex<Vec<Upload>>,
     memory: Mutex<MemoryUse>,
 }
 
@@ -190,6 +194,7 @@ impl Gpu {
             wide_matrices,
             lanes: false,
             pipelines: Mutex::default(),
+            writes: Mutex::default(),
             memory: Mutex::default(),
         };
         // `KVLM_LANES=0` switches it off, to compare.
@@ -226,6 +231,26 @@ impl Gpu {
             self.queue.submit([]);
         }
         buf
+    }
+
+    /// Write to a buffer before the next step runs.
+    ///
+    /// wgpu allocates graphics memory for every write, which fails when the card is full. So small
+    /// writes go through a few buffers in main memory that are used in turn.
+    pub(crate) fn write(&self, to: &Buf, at: u64, data: &[u8]) {
+        const SIZE: usize = 1 << 20;
+        let mut ring = self.writes.lock().unwrap();
+        if ring.is_empty() {
+            ring.extend((0..8).map(|_| Upload::new(self, SIZE as u64)));
+        }
+        ring.rotate_left(1);
+        let next = &mut ring[0];
+        // SAFETY: nothing else writes to this buffer, and the data fits.
+        let fill = |place: &Shared<u8>| unsafe { place.part(0, data.len()) }.copy_from_slice(data);
+        if next.on_card || data.len() > SIZE || next.write(self, fill).is_err() {
+            return self.queue.write_buffer(to.raw(), at, data);
+        }
+        next.send(self, |enc, from| enc.copy_buffer_to_buffer(from, 0, to.raw(), at, data.len() as u64));
     }
 
     pub(crate) fn uniform(&self, words: &[u32]) -> wgpu::Buffer {

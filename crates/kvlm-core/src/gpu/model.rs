@@ -1622,7 +1622,7 @@ impl GpuModel {
         assert!(plan.len() <= MAX_DRAFT_STEPS);
         let mut last = self.planned.lock().unwrap();
         if *last != plan {
-            self.gpu.queue.write_buffer(self.s.plan.raw(), 0, bytemuck::cast_slice(&plan));
+            self.gpu.write(&self.s.plan, 0, bytemuck::cast_slice(&plan));
             *last = plan;
         }
     }
@@ -1654,9 +1654,8 @@ impl GpuModel {
     /// Set the batch: `tokens` will be processed at position `past`.
     pub fn write_state(&self, head: StateHead, tokens: &[u32]) {
         assert!(tokens.len() <= MAX_BATCH);
-        let q = &self.gpu.queue;
-        q.write_buffer(self.s.state.raw(), 0, bytemuck::bytes_of(&head));
-        q.write_buffer(self.s.state.raw(), 32, bytemuck::cast_slice(tokens));
+        self.gpu.write(&self.s.state, 0, bytemuck::bytes_of(&head));
+        self.gpu.write(&self.s.state, 32, bytemuck::cast_slice(tokens));
         self.write_history(head.past as usize, tokens);
     }
 
@@ -1665,17 +1664,16 @@ impl GpuModel {
     pub(crate) fn write_picked(&self, past: usize, places: &[u32], residuals: &[u8], penalty: f32) {
         assert!(places.len() <= MAX_BATCH);
         let head = StateHead { past: past as u32, n: places.len() as u32, penalty, picked: 1, ..Default::default() };
-        let q = &self.gpu.queue;
-        q.write_buffer(self.s.state.raw(), 0, bytemuck::bytes_of(&head));
-        q.write_buffer(self.s.state.raw(), 32, bytemuck::cast_slice(places));
-        q.write_buffer(self.s.h.raw(), 0, residuals);
+        self.gpu.write(&self.s.state, 0, bytemuck::bytes_of(&head));
+        self.gpu.write(&self.s.state, 32, bytemuck::cast_slice(places));
+        self.gpu.write(&self.s.h, 0, residuals);
     }
 
     /// Note how many tokens of the text the layers of every section never saw.
     pub(crate) fn set_skipped(&mut self, skipped: [u32; 4]) {
         if self.skipped != skipped {
             self.skipped = skipped;
-            self.gpu.queue.write_buffer(self.s.state.raw(), 32 + 508 * 4, bytemuck::cast_slice(&skipped));
+            self.gpu.write(&self.s.state, 32 + 508 * 4, bytemuck::cast_slice(&skipped));
         }
     }
 
@@ -1719,12 +1717,12 @@ impl GpuModel {
 
     /// Note which tokens stand at the positions from `at`, for drafts copied from earlier text.
     pub(crate) fn write_history(&self, at: usize, tokens: &[u32]) {
-        self.gpu.queue.write_buffer(self.s.history.raw(), at as u64 * 4, bytemuck::cast_slice(tokens));
+        self.gpu.write(&self.s.history, at as u64 * 4, bytemuck::cast_slice(tokens));
     }
 
     /// Choose which tokens the repetition penalty applies to.
     pub fn write_seen(&self, mask: &[u32]) {
-        self.gpu.queue.write_buffer(self.s.seen.raw(), 0, bytemuck::cast_slice(mask));
+        self.gpu.write(&self.s.seen, 0, bytemuck::cast_slice(mask));
     }
 
     pub(crate) fn state(&self) -> &Buf {
@@ -1743,15 +1741,15 @@ impl GpuModel {
 
     /// Set the residuals of the batch, where the layers here start.
     pub(crate) fn write_residuals(&self, h: &[f32]) {
-        self.gpu.queue.write_buffer(self.s.h.raw(), 0, bytemuck::cast_slice(h));
+        self.gpu.write(&self.s.h, 0, bytemuck::cast_slice(h));
     }
 
     /// Set what the drafter gets to see of the batch: rows of [`Self::feature_blocks`] times 32
     /// values, and their scales. The layers here fill in their own part.
     pub(crate) fn write_features(&self, values: &[u8], scales: &[f32]) {
         if let Some(d) = &self.draft {
-            self.gpu.queue.write_buffer(d.feat_q.raw(), 0, values);
-            self.gpu.queue.write_buffer(d.feat_s.raw(), 0, bytemuck::cast_slice(scales));
+            self.gpu.write(&d.feat_q, 0, values);
+            self.gpu.write(&d.feat_s, 0, bytemuck::cast_slice(scales));
         }
     }
 
@@ -1889,7 +1887,7 @@ impl GpuModel {
         // Small pieces, each finished before the next one: with a long prompt the memory is
         // nearly full, and the copies on their way take some of it too.
         for (i, piece) in data.chunks(UPLOAD).enumerate() {
-            self.gpu.queue.write_buffer(to.raw(), (i * UPLOAD) as u64, piece);
+            self.gpu.write(to, (i * UPLOAD) as u64, piece);
             self.gpu.queue.submit([]);
             self.gpu.wait()?;
         }
