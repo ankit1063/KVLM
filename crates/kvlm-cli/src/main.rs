@@ -16,7 +16,7 @@ kvlm-cli download                 fetch the model (1.28 GB)
 kvlm-cli devices                  list the GPUs
 kvlm-cli models                   list the models on this computer, Ollama's included
 kvlm-cli run [options] <message>  answer one message
-kvlm-cli bench [options] <file>   time every prompt in a file, one per line
+kvlm-cli bench [options] <file>   time every prompt in a file, one per line, \\n for line breaks
 kvlm-cli serve [options]          answer other programs on this computer like Ollama does
 kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model needed
 
@@ -195,7 +195,7 @@ fn bench(o: &Options) -> Result<()> {
     e.generate(&warm, &params, |_| true)?;
     println!("prompt\trun\tprompt_tokens\tprompt_seconds\tgenerated\tdecode_seconds\ttokens_per_round");
     for (i, p) in prompts.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-        let ids = build_prompt(&e.tokenizer, &[Message::new(Role::User, p)], o.thinking)?;
+        let ids = build_prompt(&e.tokenizer, &[Message::new(Role::User, p.replace("\\n", "\n"))], o.thinking)?;
         for run in 0..o.runs {
             e.reset();
             let s = e.generate(&ids, &params, |_| true)?;

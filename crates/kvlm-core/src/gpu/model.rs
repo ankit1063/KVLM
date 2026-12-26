@@ -33,8 +33,11 @@ const TILED_CONTEXT: usize = 32768;
 /// Tokens (in tiles of 16) and subgroups per workgroup of attention_units.wgsl.
 const ATTENTION_TILES: u32 = 2;
 const ATTENTION_PARTS: u32 = 2;
-/// The shortest repeat worth copying from.
+/// The shortest repeat worth copying from, with a drafter as the alternative and without one.
 const SHORTEST_COPY: u32 = 8;
+pub(crate) const SHORTEST_COPY_ALONE: u32 = 3;
+/// Tokens per block, the last verified one included, for models without a drafter.
+const COPY_BLOCK: usize = TILE as usize;
 
 /// Element format of the attention cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -453,7 +456,7 @@ impl GpuModel {
         let q_width = (cfg.attn.heads * d) as u64;
         let x_blocks = cfg.ffn.max(cfg.hidden).max(q_width as usize).div_ceil(32).next_multiple_of(64) as u64;
         let most_blocks = x_blocks.max(draft.as_ref().map_or(0, |d| d.fc.blocks as u64));
-        let rows = draft.as_ref().map_or(1, |d| d.cfg.block) as u64;
+        let rows = draft.as_ref().map_or(COPY_BLOCK, |d| d.cfg.block) as u64;
         // Batched products round the row count up to a whole tile.
         let rows = rows.next_multiple_of(TILE as u64);
         let vocab = head.groups as u64 * 32;
@@ -517,7 +520,7 @@ impl GpuModel {
     }
     /// Tokens per drafted block, anchor included.
     pub fn block(&self) -> usize {
-        self.draft.as_ref().map_or(1, |d| d.cfg.block)
+        self.draft.as_ref().map_or(COPY_BLOCK, |d| d.cfg.block)
     }
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -995,11 +998,26 @@ impl GpuModel {
         g.accept_one = vec![accept(1)];
         g.sample_topk = vec![topk(TOP_K as u32)];
 
+        // --- drafted blocks -----------------------------------------------------------
+        let block = self.block() as u32;
+        g.head_block = vec![final_norm(block), head(&s.seen)];
+        g.accept_block = vec![accept(block)];
+        let alone = self.draft.is_none();
+        let shortest = if alone { SHORTEST_COPY_ALONE } else { SHORTEST_COPY };
+        let copy = |search: u32, bufs: &[(u32, &Buf)]| {
+            let defs = [("SEARCH", search), ("BLOCK", block), ("SHORTEST", shortest), ("ALONE", alone as u32)];
+            Op {
+                label: "copy search",
+                dims: if search == 1 { Dims::Reach(256) } else { Dims::Fixed(1) },
+                scan: None,
+                shapes: single(self.stage(Kernel::Copy, &defs, &[], bufs)),
+            }
+        };
+        let find = [(0, &s.state), (1, &s.history), (2, &s.found)];
+        g.copy = vec![copy(1, &find), copy(0, &[&find[..], &[(3, &s.plan), (4, &s.sizes)]].concat())];
+
         // --- drafter ------------------------------------------------------------------
         if let Some(d) = &self.draft {
-            let block = d.cfg.block as u32;
-            g.head_block = vec![final_norm(block), head(&s.seen)];
-            g.accept_block = vec![accept(block)];
             let (h, kvh) = (d.cfg.attn.heads as u32, d.cfg.attn.kv_heads as u32);
             let eps = d.cfg.norm_eps;
 
@@ -1011,18 +1029,6 @@ impl GpuModel {
                 g.inject.push(self.matmul("draft kv", &l.qkv, kv_groups, x, hb, &s.y, None));
                 g.inject.push(self.heads(cache, Some(&l.qk_norm), 0, kvh, (2 * kvh * 128, 0, kvh * 128), 2, eps));
             }
-
-            let copy = |search: u32, bufs: &[(u32, &Buf)]| {
-                let defs = [("SEARCH", search), ("BLOCK", block), ("SHORTEST", SHORTEST_COPY)];
-                Op {
-                    label: "copy search",
-                    dims: if search == 1 { Dims::Reach(256) } else { Dims::Fixed(1) },
-                    scan: None,
-                    shapes: single(self.stage(Kernel::Copy, &defs, &[], bufs)),
-                }
-            };
-            let find = [(0, &s.state), (1, &s.history), (2, &s.found)];
-            g.copy = vec![copy(1, &find), copy(0, &[&find[..], &[(3, &s.plan), (4, &s.sizes)]].concat())];
 
             // The block itself.
             let conv = |side: u32, base: &Buf, pre: Option<&Buf>| {

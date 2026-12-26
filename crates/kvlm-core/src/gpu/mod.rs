@@ -8,6 +8,7 @@ mod model;
 mod shader;
 mod weights;
 
+pub(crate) use model::SHORTEST_COPY_ALONE;
 pub use model::{GpuModel, KvPrecision, MAX_BATCH, OUT_RING, Pass, StateHead, TOP_K};
 
 use anyhow::{Context, Result, ensure};

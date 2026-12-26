@@ -5,6 +5,8 @@
 // SEARCH   every lane compares the text before one position with the end of the text.
 // else     one workgroup writes the draft, and the sizes of all the drafter's dispatches: the
 //          planned ones, or zero when a copy was found.
+// ALONE    there is no drafter. The CPU asks for a block only when it has seen a repeat, so any
+//          match will do. Without one the block still runs, with old tokens as its draft.
 
 @group(0) @binding(0) var<storage, read_write> st: State;
 @group(0) @binding(1) var<storage, read_write> history: array<u32>; // the token at every position
@@ -36,7 +38,12 @@ fn main(@builtin(local_invocation_index) li: u32) {
         let at = best & 0x3ffffu;
         let n = st.past + 1u;
         // After a poor copy only a long match is trusted, until one works out again.
+//#if ALONE
+        let least = SHORTEST;
+        st.n = BLOCK;
+//#else
         let least = select(SHORTEST, LONGEST, st.copy_failed != 0u);
+//#endif
         copying = select(0u, 1u, best != 0u && (best >> 18u) >= least);
         st.copied = copying;
         if (copying == 1u) {

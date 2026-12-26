@@ -64,6 +64,6 @@ fn main(@builtin(local_invocation_index) li: u32) {
         st.past += st.n;
 //#endif
         st.tokens[0] = pick[kept];
-        st.n = ROWS;
+        st.n = 1u; // a drafted block sets its own size
     }
 }

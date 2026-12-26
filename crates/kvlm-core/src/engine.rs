@@ -2,11 +2,11 @@
 
 use crate::config::ModelConfig;
 use crate::gguf::Gguf;
-use crate::gpu::{Gpu, GpuModel, KvPrecision, MAX_BATCH, MemoryUse, OUT_RING, Pass, StateHead};
+use crate::gpu::{Gpu, GpuModel, KvPrecision, MAX_BATCH, MemoryUse, OUT_RING, Pass, SHORTEST_COPY_ALONE, StateHead};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::Tokenizer;
 use anyhow::{Result, ensure};
-use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Instant};
+use std::{collections::{HashMap, VecDeque}, path::PathBuf, sync::Arc, time::Instant};
 
 /// Decode steps queued on the GPU before the first result is read back.
 const IN_FLIGHT: usize = 3;
@@ -16,7 +16,7 @@ const MAX_REWIND: usize = 240;
 #[derive(Clone, Debug, Default)]
 pub struct EngineOptions {
     pub model: PathBuf,
-    /// DFlash 2 drafter. Without it the engine decodes one token at a time.
+    /// DFlash 2 drafter. Without it the engine only drafts by copying from earlier text.
     pub draft: Option<PathBuf>,
     /// Index from [`crate::gpu::list_devices`]; `None` picks the fastest GPU.
     pub device: Option<usize>,
@@ -269,13 +269,13 @@ impl Engine {
             StateHead { past: self.cached.len() as u32 - 1, n: 1, penalty: 1.0, ..Default::default() },
             &[first],
         );
-        let mut policy = Policy::new(run.params.speculation, self);
+        let mut policy = Policy::new(run.params, self);
         let mut queue: VecDeque<(wgpu::Buffer, Pass)> = VecDeque::new();
         let (mut read_len, mut read_cycles) = (0u32, 0u32);
         let mut mark = Instant::now();
         loop {
             while queue.len() < IN_FLIGHT {
-                let pass = if policy.draft() { Pass::Speculate } else { Pass::Decode };
+                let pass = if policy.draft(&self.cached) { Pass::Speculate } else { Pass::Decode };
                 // Worst case: everything queued is accepted in full.
                 let ahead = (queue.len() + 2) * self.model.block();
                 if self.model.reserve(self.cached.len() + ahead).is_err() {
@@ -361,7 +361,7 @@ impl Engine {
     /// survives if it equals that sample, so speculation does not change what is generated.
     fn decode_sampled(&mut self, first: u32, run: &mut Run, sampler: &mut Sampler, seen: &mut [u32]) -> Result<()> {
         let penalty = run.params.sampling.repeat_penalty;
-        let mut policy = Policy::new(run.params.speculation, self);
+        let mut policy = Policy::new(run.params, self);
         let mut next = first;
         let mut copy_failed = 0;
         let mut mark = Instant::now();
@@ -376,7 +376,7 @@ impl Engine {
                 self.model.write_seen(seen);
             }
             self.model.write_state(StateHead { past: past as u32, n: 1, penalty, copy_failed, ..Default::default() }, &[next]);
-            let drafting = policy.draft();
+            let drafting = policy.draft(&self.cached);
             let (pass, rows) =
                 if drafting { (Pass::SpeculateSample, self.model.block()) } else { (Pass::DecodeSample, 1) };
             self.submit(pass);
@@ -473,13 +473,17 @@ struct Policy {
     /// Rounds since drafting was (re)started.
     rounds: usize,
     last: Option<Pass>,
+    /// For models without a drafter.
+    repeats: Option<Repeats>,
 }
 
 impl Policy {
-    fn new(mode: Speculation, e: &Engine) -> Self {
-        let mode = if e.has_draft() { mode } else { Speculation::Off };
+    fn new(params: &GenParams, e: &Engine) -> Self {
+        let alone = !e.has_draft();
+        let mode = if alone && !params.copy_drafts { Speculation::Off } else { params.speculation };
         Self {
             mode,
+            repeats: (alone && mode != Speculation::Off).then(Repeats::default),
             cost_plain: e.cost_plain,
             cost_round: e.cost_round,
             gain: 4.0,
@@ -490,7 +494,12 @@ impl Policy {
         }
     }
 
-    fn draft(&mut self) -> bool {
+    /// `text` is what has been read back so far. The GPU can be some steps ahead of it.
+    fn draft(&mut self, text: &[u32]) -> bool {
+        if let Some(r) = &mut self.repeats {
+            let price = if self.cost_plain * self.cost_round > 0.0 { self.cost_round / self.cost_plain } else { 1.5 };
+            return r.draft(text, price, self.mode == Speculation::Always);
+        }
         match self.mode {
             Speculation::Off => false,
             Speculation::Always => true,
@@ -509,10 +518,15 @@ impl Policy {
         let round = matches!(pass, Pass::Speculate | Pass::SpeculateSample);
         // With queued steps, the time between two results only means something when both
         // steps were of the same kind.
-        if self.last.replace(pass) == Some(pass) {
+        let same = self.last.replace(pass) == Some(pass);
+        if same || self.repeats.is_some() {
             ema(if round { &mut self.cost_round } else { &mut self.cost_plain }, seconds, 0.1);
         }
         if !round {
+            return;
+        }
+        if let Some(r) = &mut self.repeats {
+            r.observe(gained);
             return;
         }
         self.rounds += 1;
@@ -536,5 +550,115 @@ impl Policy {
     fn store(&self, e: &mut Engine) {
         e.cost_plain = self.cost_plain;
         e.cost_round = self.cost_round;
+    }
+}
+
+/// Shortest repeats, in tokens, of the four classes that [`Repeats`] keeps apart.
+const CLASSES: [usize; 4] = [SHORTEST_COPY_ALONE as usize, 5, 8, 16];
+
+/// Speculation for models without a drafter: when the end of the text has appeared before, try
+/// what followed it then.
+///
+/// Whether that pays depends on the text and on the GPU. In the manner of NeuralSplice's Neural
+/// Reflex (Apache-2.0, see README; no code taken), it learns the gain of a round for short and
+/// long repeats separately, compares it with the measured price of a round, and leaves a class
+/// alone for a while when it loses.
+#[derive(Default)]
+struct Repeats {
+    /// Where every run of three tokens last ended, and how much of the text is in there.
+    ends: HashMap<[u32; CLASSES[0]], usize>,
+    known: usize,
+    classes: [Class; CLASSES.len()],
+    /// Classes of the rounds that have not been observed yet.
+    pending: VecDeque<usize>,
+}
+
+struct Class {
+    /// Moving average of the tokens gained per round.
+    gain: f64,
+    /// Chances to let pass before the next try, and how many the last loss cost.
+    skip: usize,
+    backoff: usize,
+}
+
+impl Default for Class {
+    fn default() -> Self {
+        Self { gain: 3.0, skip: 0, backoff: 4 }
+    }
+}
+
+impl Repeats {
+    /// How much of the end of the text is repeated from its latest earlier occurrence.
+    fn repeated(&mut self, text: &[u32]) -> usize {
+        let run = |end: usize| -> [u32; CLASSES[0]] { text[end - CLASSES[0]..end].try_into().unwrap() };
+        // The run at the very end is only looked up, or it would find itself.
+        for end in (self.known + 1).max(CLASSES[0])..text.len() {
+            self.ends.insert(run(end), end);
+            self.known = end;
+        }
+        let Some(&end) = (text.len() > CLASSES[0]).then(|| self.ends.get(&run(text.len()))).flatten() else { return 0 };
+        text[..end].iter().rev().zip(text.iter().rev()).take(32).take_while(|(a, b)| a == b).count()
+    }
+
+    /// `price` is the cost of a round in plain steps.
+    fn draft(&mut self, text: &[u32], price: f64, always: bool) -> bool {
+        let n = self.repeated(text);
+        let Some(class) = CLASSES.iter().rposition(|&least| n >= least) else { return false };
+        let c = &mut self.classes[class];
+        if !always {
+            if c.skip > 0 {
+                c.skip -= 1;
+                return false;
+            }
+            if c.gain < price {
+                (c.skip, c.backoff) = (c.backoff, (c.backoff * 2).min(256));
+                // The next try decides again.
+                c.gain = price;
+                return false;
+            }
+        }
+        self.pending.push_back(class);
+        true
+    }
+
+    fn observe(&mut self, gained: usize) {
+        let Some(class) = self.pending.pop_front() else { return };
+        let c = &mut self.classes[class];
+        c.gain += 0.2 * (gained as f64 - c.gain);
+        if gained > 4 {
+            c.backoff = 4;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeats_are_measured_from_the_end() {
+        let mut r = Repeats::default();
+        assert_eq!(r.repeated(&[1, 2, 3]), 0);
+        assert_eq!(r.repeated(&[1, 2, 3, 4, 9, 2, 3, 4]), 3);
+        assert_eq!(r.repeated(&[1, 2, 3, 4, 9, 2, 3, 4, 9]), 4);
+        assert_eq!(r.repeated(&[1, 2, 3, 4, 9, 2, 3, 4, 9, 7]), 0);
+        // A loop repeats itself.
+        assert_eq!(Repeats::default().repeated(&[5; 20]), 19);
+    }
+
+    #[test]
+    fn losing_classes_pause() {
+        let text = [1, 2, 3, 4, 9, 2, 3, 4];
+        let mut r = Repeats::default();
+        let mut tries = 0;
+        for _ in 0..200 {
+            if r.draft(&text, 1.5, false) {
+                tries += 1;
+                r.observe(1);
+            }
+        }
+        assert!((5..40).contains(&tries), "{tries}");
+        let mut r = Repeats::default();
+        assert!((0..200).all(|_| r.draft(&text, 1.5, false) && { r.observe(10); true }));
     }
 }

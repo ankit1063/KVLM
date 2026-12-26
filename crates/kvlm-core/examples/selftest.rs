@@ -1,5 +1,5 @@
 //! Developer tool: end-to-end checks on a real model.
-//! `cargo run --release --example selftest -- model.gguf draft.gguf text-file [gpu]`
+//! `cargo run --release --example selftest -- model.gguf draft.gguf|- text-file [gpu]`
 //!
 //! 1. Speculative and plain greedy decoding produce the same tokens.
 //! 2. A second turn that reuses the cache matches one computed from scratch.
@@ -11,7 +11,7 @@ fn main() -> anyhow::Result<()> {
     let text = std::fs::read_to_string(&a[2])?;
     let load = |kv| {
         Engine::load(
-            &EngineOptions { model: a[0].clone().into(), draft: Some(a[1].clone().into()), device: a.get(3).map(|s| s.parse().unwrap()), kv },
+            &EngineOptions { model: a[0].clone().into(), draft: (a[1] != "-").then(|| a[1].clone().into()), device: a.get(3).map(|s| s.parse().unwrap()), kv },
             |_| {},
         )
     };
@@ -28,6 +28,7 @@ fn main() -> anyhow::Result<()> {
         "Explain how a transformer's KV cache works, step by step.".into(),
         "Erzähle eine kurze Geschichte über einen Fuchs.".into(),
         "If 3x + 7 = 31, what is x squared?".into(),
+        format!("Repeat this text word for word:\n\n{}", text.chars().take(600).collect::<String>()),
         format!("Summarise this document in five bullet points:\n\n{long}"),
     ];
     let mut kls: Vec<(KvPrecision, f64, f64, f64)> = vec![];
@@ -59,7 +60,7 @@ fn main() -> anyhow::Result<()> {
             } else { println!("  {kv:?} second turn ok, reused {} of {}", s.cached_tokens, s.prompt_tokens); }
         }
         println!("{kv:?}: {same}/{} prompts identical with speculation, {:.0} tok/s, {:.2} tokens per round, KV {} MB",
-            prompts.len(), tok as f64 / sec, 1.0 + acc as f64 / rounds as f64, e.gpu().memory().kv_cache >> 20);
+            prompts.len(), tok as f64 / sec, 1.0 + acc as f64 / rounds.max(1) as f64, e.gpu().memory().kv_cache >> 20);
 
         // Quality: next-token loss on the document, and KL divergence from the f16 cache.
         let ids: Vec<u32> = e.tokenizer.encode(&text, false).into_iter().take(1400).collect();
