@@ -30,9 +30,16 @@ const MAX_DRAFT_STEPS: usize = 128;
 /// The longest context whose decoded keys and values are kept as tiles while a prompt is read
 /// on the matrix units. Longer ones are read by attention.wgsl.
 const TILED_CONTEXT: usize = 32768;
-/// Tokens (in tiles of 16) and subgroups per workgroup of attention_units.wgsl.
-const ATTENTION_TILES: u32 = 2;
-const ATTENTION_PARTS: u32 = 2;
+/// attention_units.wgsl handles as many heads at a time as have weights of this many bytes in
+/// all, so that they stay in the GPU's cache between its passes, but at least
+/// `LEAST_HEADS`, or most of the GPU would be idle.
+const WEIGHTS_AT_ONCE: u64 = 20 << 20;
+const LEAST_HEADS: u32 = 8;
+/// The number of heads taken at a time is a multiple of this.
+const HEAD_STEP: u32 = 4;
+/// Tiles of 16 tokens and pieces of 16 values per workgroup of its last pass.
+const MIX_TILES: u32 = 2;
+const MIX_PIECES: u32 = 4;
 /// The shortest repeat worth copying from, with a drafter as the alternative and without one.
 const SHORTEST_COPY: u32 = 8;
 pub(crate) const SHORTEST_COPY_ALONE: u32 = 3;
@@ -137,8 +144,8 @@ struct Scan {
     many: Stage,
     combine_split: Stage,
     combine_whole: Stage,
-    /// Replaces `many` on the matrix units: decode the cache, sort the queries, scan.
-    units: Option<[Stage; 3]>,
+    /// Replaces `many` on the matrix units.
+    units: Option<Units>,
     heads: u32,
     kv_heads: u32,
     /// Heads or positions that one workgroup of attention_tiles.wgsl takes.
@@ -147,16 +154,46 @@ struct Scan {
     slots: u32,
 }
 
+/// Attention on the matrix units. See attention_tiles.wgsl and attention_units.wgsl.
+struct Units {
+    cache: Stage,
+    queries: Stage,
+    /// Score, weigh and mix, for the heads from every `HEAD_STEP`-th on.
+    passes: Vec<[Stage; 3]>,
+    /// Tiles of 16 tokens per workgroup of the first pass.
+    score_tiles: u32,
+    /// Workgroups that share the values of a head in the last pass.
+    mix_shares: u32,
+}
+
+/// Bytes of attention weights per head for `t` tokens that see `seen` positions.
+fn weight_bytes(t: u32, seen: u32) -> u64 {
+    t.next_multiple_of(16) as u64 * position_pairs(seen) as u64 * 64
+}
+
+/// Pairs of position tiles that cover `seen` positions, wherever the first one starts.
+fn position_pairs(seen: u32) -> u32 {
+    (seen + 16).div_ceil(32)
+}
+
 impl Scan {
     fn steps(&self, t: u32, reach: u32, mut run: impl FnMut(&Stage, [u32; 3])) {
-        if let Some([cache, queries, scan]) = &self.units
+        if let Some(u) = &self.units
             && t > TILE
             && reach <= TILED_CONTEXT as u32
         {
             let seen = reach.min(self.window.saturating_add(MAX_BATCH as u32 + 16));
-            run(cache, [seen.div_ceil(self.per_group), self.kv_heads, 1]);
-            run(queries, [t, self.heads.div_ceil(self.per_group), 1]);
-            run(scan, [t.div_ceil(ATTENTION_TILES * 16), self.heads, 1]);
+            run(&u.cache, [seen.div_ceil(self.per_group), self.kv_heads, 1]);
+            run(&u.queries, [t, self.heads.div_ceil(self.per_group), 1]);
+            let fit = (WEIGHTS_AT_ONCE / weight_bytes(t, seen)) as u32;
+            let n = (fit / HEAD_STEP * HEAD_STEP).max(LEAST_HEADS);
+            for first in (0..self.heads).step_by(n as usize) {
+                let n = n.min(self.heads - first);
+                let [score, weigh, mix] = &u.passes[(first / HEAD_STEP) as usize];
+                run(score, [t.div_ceil(u.score_tiles * 16), n, position_pairs(seen)]);
+                run(weigh, [t.div_ceil(16), n, 1]);
+                run(mix, [t.div_ceil(MIX_TILES * 16), n, u.mix_shares]);
+            }
             return run(&self.combine_whole, [t, self.heads, 1]);
         }
         let (scan, combine, n) = if t > TILE {
@@ -256,6 +293,9 @@ struct Scratch {
     query_tiles: Buf,
     key_tiles: Buf,
     value_tiles: Buf,
+    /// Attention weights of a few heads, and the highest score of each token and tile.
+    weights: Buf,
+    peaks: Buf,
     rope: Buf,
 }
 
@@ -489,6 +529,8 @@ impl GpuModel {
             query_tiles: sc("query tiles", if gpu.matrix_units { b * q_width * 2 } else { 0 }),
             key_tiles: sc("key tiles", 0),
             value_tiles: sc("value tiles", 0),
+            weights: sc("attention weights", 0),
+            peaks: sc("attention peaks", 0),
             rope: gpu.upload(MemKind::Scratch, "rotary table", bytemuck::cast_slice(&rope)),
         };
         let mut m = Self {
@@ -592,11 +634,15 @@ impl GpuModel {
         }
         gpu.queue.submit([enc.finish()]);
         if gpu.matrix_units {
-            // Whole rounds of the scan read past the last position.
-            let tiled = cap.max(sliding_slots).min(TILED_CONTEXT) + 16 * (ATTENTION_PARTS as usize + 1);
+            // Scores are computed for pairs of tiles, which read past the last position.
+            let tiled = cap.max(sliding_slots).min(TILED_CONTEXT) + 48;
             let bytes = (tiled * kvh * d * 2) as u64;
             self.s.key_tiles = gpu.storage(MemKind::Scratch, "key tiles", bytes);
             self.s.value_tiles = gpu.storage(MemKind::Scratch, "value tiles", bytes);
+            let least = weight_bytes(MAX_BATCH as u32, tiled as u32) * LEAST_HEADS as u64;
+            let bytes = least.max(WEIGHTS_AT_ONCE);
+            self.s.weights = gpu.storage(MemKind::Scratch, "attention weights", bytes);
+            self.s.peaks = gpu.storage(MemKind::Scratch, "attention peaks", bytes / 8);
         }
         self.capacity = cap;
         self.build();
@@ -819,22 +865,41 @@ impl GpuModel {
         };
         let units = (self.gpu.matrix_units && block == 0).then(|| {
             let params = [heads, kv_heads, c.slots as u32, window, 0, 0, 0, 0];
-            let tiles = [(5, &s.query_tiles), (6, &s.key_tiles), (7, &s.value_tiles)];
-            [
-                self.stage(
+            let (queries, keys, values) = ((5, &s.query_tiles), (6, &s.key_tiles), (7, &s.value_tiles));
+            let score_tiles = (512 / d).clamp(2, 8);
+            let pass = |first: u32, step: u32, bufs: &[(u32, &Buf)]| {
+                let shape = [("STEP", step), ("TILES", score_tiles), ("MIX", MIX_TILES), ("OWN", MIX_PIECES)];
+                let params = [heads, kv_heads, c.slots as u32, window, 0, 0, 0, first];
+                let bufs = [&[(1, &s.weights), (4, &s.state)], bufs].concat();
+                self.stage(Kernel::AttentionUnits, &[&shape[..], &[kv[1], scale]].concat(), &params, &bufs)
+            };
+            let peaks = (2, &s.peaks);
+            Units {
+                cache: self.stage(
                     Kernel::AttentionTiles,
                     &[kv[0], kv[1], kv[2], ("QUERIES", 0)],
                     &params,
-                    &[(2, &c.k), (3, &c.v), (4, &s.state), tiles[1], tiles[2]],
+                    &[(2, &c.k), (3, &c.v), (4, &s.state), keys, values],
                 ),
-                self.stage(Kernel::AttentionTiles, &[kv[0], kv[1], kv[2], ("QUERIES", 1)], &params, &[(1, &s.q), tiles[0]]),
-                self.stage(
-                    Kernel::AttentionUnits,
-                    &[("TILES", ATTENTION_TILES), ("PARTS", ATTENTION_PARTS), kv[1], scale],
+                queries: self.stage(
+                    Kernel::AttentionTiles,
+                    &[kv[0], kv[1], kv[2], ("QUERIES", 1)],
                     &params,
-                    &[(4, &s.state), tiles[0], tiles[1], tiles[2], (8, &s.parts)],
+                    &[(1, &s.q), queries],
                 ),
-            ]
+                passes: (0..heads)
+                    .step_by(HEAD_STEP as usize)
+                    .map(|first| {
+                        [
+                            pass(first, 0, &[peaks, queries, keys]),
+                            pass(first, 1, &[peaks, (8, &s.parts)]),
+                            pass(first, 2, &[values, (8, &s.parts)]),
+                        ]
+                    })
+                    .collect(),
+                score_tiles,
+                mix_shares: d / 16 / MIX_PIECES,
+            }
         });
         Op {
             label: "attention",

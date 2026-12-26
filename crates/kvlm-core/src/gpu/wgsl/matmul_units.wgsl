@@ -16,36 +16,39 @@ struct Params { blocks: u32, y_offset: u32, x_stride: u32, y_stride: u32, first_
 @group(0) @binding(3) var<storage, read_write> x: array<f16>;
 @group(0) @binding(5) var<storage, read_write> y: array<f32>;
 
-var<workgroup> weights: array<f16, 1024 * PARTS>; // [part][row][column]
+var<workgroup> weights: array<vec4<f16>, 256 * PARTS>; // [part][row][column / 4]
 var<workgroup> sums: array<f16, 512 * TILES * PARTS>; // [part][row / 16][tile][token][row % 16]
+
+// Four signed bytes as half floats, without the slow conversion: a number n from 0 to 255 in the
+// middle bits of a half float with the exponent of 256 reads as 256 + n.
+fn signed(bytes: u32) -> vec4<f16> {
+    let n = bytes ^ 0x80808080u;
+    let even = bitcast<vec2<f16>>(((n & 0x00ff00ffu) << 2u) | 0x5c005c00u);
+    let odd = bitcast<vec2<f16>>((((n >> 8u) & 0x00ff00ffu) << 2u) | 0x5c005c00u);
+    return vec4<f16>(even.x, odd.x, even.y, odd.y) - 384.0h;
+}
 
 @compute @workgroup_size(32 * PARTS)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let part = li >> 5u;
     let row = li & 31u;
-    let mine = part * 1024u;
+    let mine = part * 256u;
     var acc: array<coop_mat16x16<f16, C>, 2 * TILES>;
 
     for (var b = part; b < BLOCKS; b += PARTS) {
         let v = weights_at(p.first_group + wg.x, BLOCKS, b, row);
         let low = f16(v.low);
         for (var k = 0u; k < 4u; k++) {
-            let lo = vec4<f16>(unpack4xI8(v.lo[k])) * f16(v.scale.x) - low;
-            let hi = vec4<f16>(unpack4xI8(v.hi[k])) * f16(v.scale.y) - low;
-            let to = mine + row * 32u + k * 4u;
-            weights[to] = lo.x;
-            weights[to + 1u] = lo.y;
-            weights[to + 2u] = lo.z;
-            weights[to + 3u] = lo.w;
-            weights[to + 16u] = hi.x;
-            weights[to + 17u] = hi.y;
-            weights[to + 18u] = hi.z;
-            weights[to + 19u] = hi.w;
+            let lo = signed(v.lo[k]) * f16(v.scale.x) - low;
+            let hi = signed(v.hi[k]) * f16(v.scale.y) - low;
+            let to = mine + row * 8u + k;
+            weights[to] = lo;
+            weights[to + 4u] = hi;
         }
         workgroupBarrier();
         for (var side = 0u; side < 2u; side++) {
-            let upper = coopLoadT<coop_mat16x16<f16, A>>(&weights[mine + side * 16u], 32u);
-            let lower = coopLoadT<coop_mat16x16<f16, A>>(&weights[mine + 512u + side * 16u], 32u);
+            let upper = coopLoadT<coop_mat16x16<f16, A>>(&weights[mine + side * 4u], 8u);
+            let lower = coopLoadT<coop_mat16x16<f16, A>>(&weights[mine + 128u + side * 4u], 8u);
             for (var t = 0u; t < TILES; t++) {
                 let tile = ((wg.y * TILES + t) * BLOCKS * 2u + b * 2u + side) * 256u;
                 let xt = coopLoad<coop_mat16x16<f16, B>>(&x[tile], 16u);

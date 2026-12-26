@@ -64,7 +64,30 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
         Kernel::Copy => &[include_str!("wgsl/copy.wgsl")],
     };
     for part in std::iter::once(&include_str!("wgsl/common.wgsl")).chain(parts) {
-        preprocess(part, defs, &mut out);
+        preprocess(&unroll(part, defs), defs, &mut out);
+    }
+    out
+}
+
+/// Repeat the lines between `//#for i N` and `//#next i` N times, with `$i` replaced by 0, 1, ...
+/// N is a product of numbers and constants. Drivers keep an array in slow memory if they do not
+/// unroll every loop that indexes it, and whether they do is hard to predict.
+fn unroll(src: &str, defs: &[(&str, u32)]) -> String {
+    let mut out = String::new();
+    let mut lines = src.lines();
+    while let Some(line) = lines.next() {
+        let Some((name, count)) = line.trim_start().strip_prefix("//#for ").and_then(|l| l.split_once(' ')) else {
+            out += line;
+            out.push('\n');
+            continue;
+        };
+        let value = |f: &str| f.parse().ok().or_else(|| defs.iter().find(|d| d.0 == f).map(|d| d.1));
+        let count: u32 = count.split('*').map(|f| value(f.trim()).expect("a number or a constant")).product();
+        let end = format!("//#next {name}");
+        let body: Vec<&str> = lines.by_ref().take_while(|l| l.trim_start() != end).collect();
+        for i in 0..count {
+            out += &unroll(&body.join("\n").replace(&format!("${name}"), &i.to_string()), defs);
+        }
     }
     out
 }
