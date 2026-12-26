@@ -8,7 +8,7 @@ use super::shader::Kernel;
 use super::upload::Upload;
 use super::weights::{self, Matrix, Stack};
 use super::{Buf, Gpu, MemKind};
-use crate::{cpu, skim};
+use crate::{cpu, sampler::Sampler, skim};
 use crate::config::{Activation, DraftConfig, Gate, LayerKind, Mixing, ModelConfig, rope_freqs};
 use crate::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
@@ -309,6 +309,8 @@ struct Scratch {
     /// Bitmask of tokens subject to the repetition penalty.
     seen: Buf,
     no_seen: Buf,
+    /// How to draw a token.
+    choice: Buf,
     out: Buf,
     steps: Buf,
     /// The token at every position of the context.
@@ -411,6 +413,9 @@ struct Graph {
     head_all: Vec<Op>,
     accept_one: Vec<Op>,
     accept_block: Vec<Op>,
+    /// The same, but they draw a token at random.
+    choose_one: Vec<Op>,
+    choose_block: Vec<Op>,
     sample_topk: Vec<Op>,
     inject: Vec<Op>,
     draft: Vec<Op>,
@@ -451,6 +456,8 @@ pub struct GpuModel {
     ts: Option<Profiler>,
     /// Copy drafts from earlier text where possible, instead of running the drafter.
     pub copying: bool,
+    /// Whether `Decode` and `Speculate` draw tokens at random. See `set_choice`.
+    choosing: bool,
     /// What `plan` holds.
     planned: std::sync::Mutex<Vec<[u32; 3]>>,
     /// Tokens of a skimmed prompt that the layers of each section never saw.
@@ -636,6 +643,7 @@ impl GpuModel {
             best: sc("group maxima", rows * vocab / 32 * 8),
             seen: sc("penalty mask", vocab / 8),
             no_seen: sc("empty mask", vocab / 8),
+            choice: sc("sampling settings", 16),
             out: sc("output", OUT_RING as u64 * 4),
             steps: sc("step sizes", OUT_RING as u64 * 4),
             history: sc("tokens", (CONTEXT_LIMIT as u64 + 512) * 4),
@@ -678,6 +686,7 @@ impl GpuModel {
             early: vec![],
             ts: None,
             copying: true,
+            choosing: false,
             planned: Default::default(),
             skipped: [0; 4],
         };
@@ -1332,15 +1341,19 @@ impl GpuModel {
             )),
         };
         let head = |label, seen| self.matmul(label, &self.head, all(&self.head), x, hb, &s.logits, Some(seen));
-        let accept = |rows: u32| Op {
+        let accept = |rows: u32, choose: bool| Op {
             label: "accept",
             dims: Dims::Fixed(1),
             scan: None,
             shapes: single(self.stage(
                 Kernel::Accept,
-                &[("ROWS", rows), ("OUT_RING", OUT_RING as u32)],
-                &[rows, self.head.groups, 0, 0],
-                &[(1, &s.best), (2, &s.state), (3, &s.out), (4, &s.steps), (5, &s.history)],
+                &[("ROWS", rows), ("OUT_RING", OUT_RING as u32), ("CHOOSE", choose as u32)],
+                &[rows, self.head.groups, 0, 0][..if choose { 0 } else { 4 }],
+                &if choose {
+                    vec![(2, &s.state), (3, &s.out), (4, &s.steps), (5, &s.history), (6, &s.cand), (7, &s.choice), (8, &s.seen)]
+                } else {
+                    vec![(1, &s.best), (2, &s.state), (3, &s.out), (4, &s.steps), (5, &s.history)]
+                },
             )),
         };
         let topk = |k: u32| Op {
@@ -1356,13 +1369,15 @@ impl GpuModel {
             )),
         };
         g.head_one = vec![final_norm(1), head("head", &s.seen)];
-        g.accept_one = vec![accept(1)];
+        g.accept_one = vec![accept(1, false)];
         g.sample_topk = vec![topk(TOP_K as u32)];
+        g.choose_one = vec![topk(TOP_K as u32), accept(1, true)];
 
         // --- drafted blocks -----------------------------------------------------------
         let block = self.block() as u32;
         g.head_block = vec![final_norm(block), head("head", &s.seen)];
-        g.accept_block = vec![accept(block)];
+        g.accept_block = vec![accept(block, false)];
+        g.choose_block = vec![topk(TOP_K as u32), accept(block, true)];
         g.head_all = vec![final_norm(0), head("head", &s.seen)];
         let alone = self.draft.is_none();
         let shortest = if alone { SHORTEST_COPY_ALONE } else { SHORTEST_COPY };
@@ -1559,7 +1574,7 @@ impl GpuModel {
                 target(g, &mut seq, 1, g.target.len());
                 add(&mut seq, &g.head_one, 1);
                 add(&mut seq, &g.inject, 1);
-                add(&mut seq, if what == Pass::Decode { &g.accept_one } else { &g.sample_topk }, 1);
+                add(&mut seq, if what == Pass::DecodeSample { &g.sample_topk } else if self.choosing { &g.choose_one } else { &g.accept_one }, 1);
             }
             Pass::Draft => add(&mut seq, &g.draft, block),
             Pass::Verify { n } => {
@@ -1576,7 +1591,7 @@ impl GpuModel {
                 target(g, &mut seq, block, g.target.len());
                 add(&mut seq, &g.head_block, block);
                 add(&mut seq, &g.inject, block);
-                add(&mut seq, if what == Pass::Speculate { &g.accept_block } else { &g.sample_topk }, block);
+                add(&mut seq, if what == Pass::SpeculateSample { &g.sample_topk } else if self.choosing { &g.choose_block } else { &g.accept_block }, block);
             }
         }
         let reach = self.reach as u32;
@@ -1721,6 +1736,15 @@ impl GpuModel {
     }
 
     /// Choose which tokens the repetition penalty applies to.
+    /// How the next `Decode` and `Speculate` steps pick tokens. `None` is the best one, without
+    /// any penalty.
+    pub fn set_choice(&mut self, sampler: Option<&Sampler>) {
+        self.choosing = sampler.is_some();
+        if let Some(s) = sampler {
+            self.gpu.write(&self.s.choice, 0, bytemuck::cast_slice(&s.for_gpu(TOP_K)));
+        }
+    }
+
     pub fn write_seen(&self, mask: &[u32]) {
         self.gpu.write(&self.s.seen, 0, bytemuck::cast_slice(mask));
     }

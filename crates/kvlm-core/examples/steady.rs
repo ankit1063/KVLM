@@ -21,7 +21,8 @@ fn main() -> anyhow::Result<()> {
     };
     let mut m = GpuModel::load(Gpu::new(None)?, &g, None, kv, |_| {})?;
     m.reserve(past + 256)?;
-    let pass = Pass::Prompt { n: batch, sample: false };
+    // `SAMPLE=1` also predicts what follows.
+    let pass = Pass::Prompt { n: batch, sample: std::env::var("SAMPLE").is_ok() };
     let mut all = vec![];
     let mut pause = std::env::var("PAUSE").ok().and_then(|p| {
         let (at, rest) = p.split_once(':')?;

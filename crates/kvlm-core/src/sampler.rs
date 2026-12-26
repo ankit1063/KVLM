@@ -46,28 +46,43 @@ pub fn penalize(logit: f32, penalty: f32) -> f32 {
     if logit > 0.0 { logit / penalty } else { logit * penalty }
 }
 
+/// PCG. The same as in accept.wgsl.
+fn hash(x: u32) -> u32 {
+    let v = x.wrapping_mul(747796405).wrapping_add(2891336453);
+    let w = ((v >> ((v >> 28) + 4)) ^ v).wrapping_mul(277803737);
+    (w >> 22) ^ w
+}
+
+/// Its random numbers depend only on the seed and on how many tokens came before.
 pub struct Sampler {
     params: SamplingParams,
-    rng: u64,
+    key: u32,
+    /// Tokens picked so far.
+    at: u32,
 }
 
 impl Sampler {
     pub fn new(params: SamplingParams) -> Self {
-        Self { params, rng: params.seed ^ 0x9E37_79B9_7F4A_7C15 }
+        Self { params, key: hash(params.seed as u32 ^ hash((params.seed >> 32) as u32)), at: 0 }
     }
 
-    /// SplitMix64, mapped to `[0, 1)`.
-    fn uniform(&mut self) -> f64 {
-        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    /// The settings as accept.wgsl reads them. There are `cands` candidates.
+    pub(crate) fn for_gpu(&self, cands: usize) -> [u32; 4] {
+        let p = &self.params;
+        let keep = if p.top_k == 0 { cands } else { p.top_k.min(cands) };
+        [p.temperature.to_bits(), keep as u32, p.top_p.to_bits(), self.key]
     }
 
-    /// Pick from `cands`, which are sorted best first. `fresh` are tokens accepted after the
-    /// GPU computed the logits, so their repetition penalty still has to be applied here.
+    /// In `[0, 1)`.
+    fn uniform(&self) -> f64 {
+        (hash(self.at ^ self.key) >> 8) as f64 / (1 << 24) as f64
+    }
+
+    /// Pick from `cands`, which are sorted best first. `fresh` are tokens that first
+    /// appeared after the GPU computed the logits, so they still have to get their penalty here.
     pub fn pick(&mut self, cands: &mut Vec<(u32, f32)>, fresh: &[u32]) -> u32 {
+        let mut u = self.uniform();
+        self.at += 1;
         let p = self.params;
         if p.repeat_penalty != 1.0 && !fresh.is_empty() {
             for c in cands.iter_mut().filter(|c| fresh.contains(&c.0)) {
@@ -90,7 +105,7 @@ impl Sampler {
             mass += probs[n];
             n += 1;
         }
-        let mut u = self.uniform() * mass;
+        u *= mass;
         for (c, w) in cands.iter().zip(&probs[..n]) {
             u -= w;
             if u < 0.0 {

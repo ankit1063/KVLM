@@ -503,10 +503,13 @@ impl Engine {
         if run.push(self, &[first]) {
             if self.split.is_some() {
                 self.decode_split(first, &mut run, &mut sampler, &mut seen)?;
-            } else if params.sampling.is_pure_greedy() {
-                self.decode_greedy(first, &mut run)?;
             } else {
-                self.decode_sampled(first, &mut run, &mut sampler, &mut seen)?;
+                if penalty != 1.0 {
+                    seen[first as usize / 32] |= 1 << (first % 32);
+                    self.model.write_seen(&seen);
+                }
+                self.model.set_choice((!params.sampling.is_pure_greedy()).then_some(&sampler));
+                self.decode_queued(first, &mut run)?;
             }
         }
         let early = std::mem::take(&mut self.early);
@@ -606,10 +609,13 @@ impl Engine {
         Ok(rb)
     }
 
-    /// Greedy decoding with several steps queued ahead. The GPU accepts tokens by itself.
-    fn decode_greedy(&mut self, first: u32, run: &mut Run) -> Result<()> {
+    /// Decoding with several steps queued ahead. The GPU picks and accepts tokens by itself.
+    ///
+    /// Every token is drawn from the model's own distribution, and a drafted one only survives if
+    /// it equals that, so speculation does not change what is generated.
+    fn decode_queued(&mut self, first: u32, run: &mut Run) -> Result<()> {
         self.model.write_state(
-            StateHead { past: self.cached.len() as u32 - 1, n: 1, penalty: 1.0, ..Default::default() },
+            StateHead { past: self.cached.len() as u32 - 1, n: 1, penalty: run.params.sampling.repeat_penalty, ..Default::default() },
             &[first],
         );
         let mut policy = Policy::new(run.params, self);
@@ -701,62 +707,6 @@ impl Engine {
         rb.unmap();
         Ok((head, out, steps))
     }
-
-    /// Decoding with sampling or a repetition penalty: the CPU picks each token.
-    ///
-    /// Every position is sampled from the target's own distribution and a drafted token only
-    /// survives if it equals that sample, so speculation does not change what is generated.
-    fn decode_sampled(&mut self, first: u32, run: &mut Run, sampler: &mut Sampler, seen: &mut [u32]) -> Result<()> {
-        let penalty = run.params.sampling.repeat_penalty;
-        let mut policy = Policy::new(run.params, self);
-        let mut next = first;
-        let mut copy_failed = 0;
-        let mut mark = Instant::now();
-        loop {
-            if self.model.reserve(self.cached.len() + 2 * self.model.block()).is_err() {
-                run.stats.stop = StopReason::ContextFull;
-                return Ok(());
-            }
-            let past = self.cached.len() - 1;
-            if penalty != 1.0 {
-                seen[next as usize / 32] |= 1 << (next % 32);
-                self.model.write_seen(seen);
-            }
-            self.model.write_state(StateHead { past: past as u32, n: 1, penalty, copy_failed, ..Default::default() }, &[next]);
-            let drafting = policy.draft(&self.cached);
-            let (pass, rows) =
-                if drafting { (Pass::SpeculateSample, self.model.block()) } else { (Pass::DecodeSample, 1) };
-            self.submit(pass);
-            let (head, tokens, cands) = self.model.read_step(rows)?;
-            self.written = self.written.max(past + rows);
-
-            let mut ids = Vec::with_capacity(rows);
-            for (i, mut c) in cands.into_iter().enumerate() {
-                let id = sampler.pick(&mut c, &ids);
-                ids.push(id);
-                if penalty != 1.0 {
-                    seen[id as usize / 32] |= 1 << (id % 32);
-                }
-                // Row i assumed drafted token i + 1 came next; stop at the first miss.
-                if i + 1 < rows && tokens[i + 1] != id {
-                    break;
-                }
-            }
-            if drafting && head.copied == 1 {
-                run.stats.copied += 1;
-                copy_failed = (ids.len() <= 5) as u32;
-            }
-            self.model.write_history(past + 1, &ids);
-            policy.observe(pass, ids.len(), mark.elapsed().as_secs_f64());
-            mark = Instant::now();
-            run.count(pass, ids.len());
-            next = *ids.last().unwrap();
-            if !run.push(self, &ids) {
-                policy.store(self);
-                return Ok(());
-            }
-        }
-    }
 }
 
 impl Engine {
@@ -812,10 +762,13 @@ impl Engine {
             self.written = self.written.max(past + tokens.len());
 
             let mut ids = Vec::with_capacity(tokens.len());
+            // Those that had no penalty yet when the logits were computed.
+            let mut fresh = vec![];
             for (i, mut c) in cands.into_iter().enumerate() {
-                let id = sampler.pick(&mut c, &ids);
+                let id = sampler.pick(&mut c, &fresh);
                 ids.push(id);
-                if penalty != 1.0 {
+                if penalty != 1.0 && seen[id as usize / 32] >> (id % 32) & 1 == 0 {
+                    fresh.push(id);
                     seen[id as usize / 32] |= 1 << (id % 32);
                 }
                 if tokens.get(i + 1) != Some(&id) {

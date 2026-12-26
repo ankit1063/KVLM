@@ -3,6 +3,9 @@
 // Each group of 32 logits already has its maximum in `best`. A token in the top K must sit
 // in one of the K groups with the largest maxima, so the search narrows in three rounds:
 // 256 lanes of groups -> K lanes -> K groups -> K tokens. Ranking counts larger entries.
+//
+// The K maxima found in one round are K entries of the next. So what is below the smallest of
+// them cannot make it, and only the few others are collected and ranked.
 
 struct Params { groups: u32, vocab: u32, pad0: u32, pad1: u32 }
 
@@ -14,6 +17,8 @@ struct Params { groups: u32, vocab: u32, pad0: u32, pad1: u32 }
 // Constants from Rust: TOPK, LANE (groups per lane: 256 * LANE * 32 >= vocabulary).
 var<workgroup> v: array<vec2<f32>, max(32, LANE) * TOPK>;
 var<workgroup> chosen: array<u32, TOPK>;
+var<workgroup> least: array<f32, 2>;
+var<workgroup> count: array<atomic<u32>, 2>;
 
 fn above(a: vec2<f32>, b: vec2<f32>) -> bool {
     return a.x > b.x || (a.x == b.x && bitcast<u32>(a.y) < bitcast<u32>(b.y));
@@ -38,28 +43,34 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     workgroupBarrier();
     var r = rank(li, 256u);
     if (r < TOPK) { chosen[r] = li; }
+    if (r == TOPK - 1u) { least[0] = m.x; }
+    if (li < 2u) { atomicStore(&count[li], 0u); }
     workgroupBarrier();
     // Round 2: rank the groups inside the chosen lanes.
     for (var i = li; i < TOPK * LANE; i += 256u) {
         let g = chosen[i / LANE] * LANE + i % LANE;
-        var x = -1e30;
-        if (g < p.groups) { x = best[t * p.groups + g].x; }
-        v[i] = vec2<f32>(x, bitcast<f32>(g));
+        if (g >= p.groups) { continue; }
+        let x = best[t * p.groups + g].x;
+        if (x >= least[0]) { v[atomicAdd(&count[0], 1u)] = vec2<f32>(x, bitcast<f32>(g)); }
     }
     workgroupBarrier();
-    for (var i = li; i < TOPK * LANE; i += 256u) {
-        r = rank(i, TOPK * LANE);
+    var n = atomicLoad(&count[0]);
+    for (var i = li; i < n; i += 256u) {
+        r = rank(i, n);
         if (r < TOPK) { chosen[r] = bitcast<u32>(v[i].y); }
+        if (r == TOPK - 1u) { least[1] = v[i].x; }
     }
     workgroupBarrier();
     // Round 3: rank the tokens inside the chosen groups.
     for (var i = li; i < TOPK * 32u; i += 256u) {
         let id = chosen[i / 32u] * 32u + i % 32u;
-        v[i] = vec2<f32>(logits[t * p.groups * 32u + id], bitcast<f32>(id));
+        let x = logits[t * p.groups * 32u + id];
+        if (x >= least[1]) { v[atomicAdd(&count[1], 1u)] = vec2<f32>(x, bitcast<f32>(id)); }
     }
     workgroupBarrier();
-    for (var i = li; i < TOPK * 32u; i += 256u) {
-        r = rank(i, TOPK * 32u);
+    n = atomicLoad(&count[1]);
+    for (var i = li; i < n; i += 256u) {
+        r = rank(i, n);
         if (r < TOPK) { cand[t * TOPK + r] = v[i]; }
     }
 }
