@@ -95,6 +95,21 @@ mod scenes {
             chat(s, usize::MAX)
         }),
         ("thinking", |s| chat(s, 40)),
+        ("memory", |s| {
+            // The model notes two facts itself, into a file that only this picture uses.
+            let path = std::env::temp_dir().join("kvlm-memory-scene.json");
+            let _ = std::fs::remove_file(&path);
+            ready(s);
+            s.memory = kvlm_core::memory::Memory::open(&path).ok();
+            for text in ["My dog is called Biscuit, and I work as a nurse in Pune.", "I am a vegetarian. What could I cook tonight?"] {
+                s.ask(text.into());
+                follow(s, usize::MAX);
+                // What it learned comes after the reply.
+                if let Some(Ok(u)) = s.link.as_ref().map(|l| l.updates.recv_timeout(std::time::Duration::from_secs(20))) {
+                    s.apply(u);
+                }
+            }
+        }),
         ("pasted", |s| {
             // A long text goes in, the model reads it, and the question follows.
             ready(s);

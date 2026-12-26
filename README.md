@@ -34,6 +34,10 @@ The downloads are not signed with a paid developer certificate, so both systems 
 
 ![The model thinking, dark theme](docs/images/thinking-dark.png)
 
+Memory between chats: the model noted diet, work and dog by itself, and uses them in its answers. The notes stay on the computer.
+
+![A reply that uses what KVLM remembers, with the list of facts in the panel](docs/images/memory.png)
+
 ## Benchmarks
 
 > **Correction, 26 December 2026:** the numbers for Ollama and llama.cpp below are too low. Windows slows programs that run in the background, and KVLM switches that off for itself. The other two ran slowed. In a check with Gemma 3 1B, llama.cpp wrote 12% faster and read short questions over 50% faster without the slowdown. Everything is being measured again with all programs at full speed. The Muse Glimmer table is not affected.

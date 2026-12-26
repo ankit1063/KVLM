@@ -6,7 +6,7 @@
     python bench/race.py draw race.json race.gif       needs Pillow and ffmpeg
 
 The engines are asked through their streaming APIs, one after the other, so that each has the
-GPU to itself. Each answers a long warm-up question first, then the prompt RUNS times with
+GPU to itself, and all of them at full speed: Windows slows background programs otherwise. Each answers a long warm-up question first, then the prompt RUNS times with
 another question in between, and the run with the median time is shown. The replay keeps the
 time at which every piece of text arrived. The tokens per second at the end are the engine's
 own figure; until then they are estimated from the share of the text that has arrived.
@@ -15,10 +15,11 @@ own figure; until then they are estimated from the share of the text that has ar
 import json, subprocess, sys, time, urllib.request
 from pathlib import Path
 
-from bench import LFM, llama_server
+import bench
+from bench import LFM, full_speed, llama_server, own_ollama
 
 HERE = Path(__file__).parent
-KVLM, OLLAMA = "http://127.0.0.1:11500", "http://127.0.0.1:11434"
+KVLM = "http://127.0.0.1:11500"
 RUNS = 3
 
 
@@ -29,7 +30,7 @@ def first_prompt(file):
 def engines(model, ollama=None, options=None, notes=("drafts copied from earlier text", "its normal settings", "its normal settings")):
     return [dict(name="KVLM", note=notes[0], url=KVLM, model=model, options={}),
             dict(name="llama.cpp", note=notes[1], model=model),
-            dict(name="Ollama", note=notes[2], url=OLLAMA, model=ollama or model, options=options or {})]
+            dict(name="Ollama", note=notes[2], model=ollama or model, options=options or {})]
 
 
 # Always the first prompt of a benchmark set, whichever engine it suits.
@@ -94,14 +95,20 @@ def run(e, prompt):
 
 
 def record(race):
-    for e in race["engines"]:
-        if e["name"] == "llama.cpp":
-            with llama_server(e["model"], False) as e["url"]:
+    with own_ollama():
+        for e in race["engines"]:
+            if e["name"] == "llama.cpp":
+                with llama_server(e["model"], False) as e["url"]:
+                    e |= run(e, race["prompt"])
+            else:
+                if e["name"] == "Ollama":
+                    # Its settings decide which program it starts, so load it with those of the race.
+                    e["url"] = bench.OLLAMA.removesuffix("/api/")
+                    ask(e, "Hello", 1)
+                    full_speed(bench.OLLAMA_PID)
                 e |= run(e, race["prompt"])
-        else:
-            e |= run(e, race["prompt"])
-            stream(e["url"] + "/api/generate", dict(model=e["model"], keep_alive=0)).read()
-        print(f"{e['name']}: {e['tokens']} tokens in {e['pieces'][-1][0]:.2f} s, {e['speed']:.0f} tokens/s")
+                stream(e["url"] + "/api/generate", dict(model=e["model"], keep_alive=0)).read()
+            print(f"{e['name']}: {e['tokens']} tokens in {e['pieces'][-1][0]:.2f} s, {e['speed']:.0f} tokens/s")
     return race
 
 

@@ -18,6 +18,9 @@ Engines: kvlm          its normal settings
                        the GPU, flash attention, and for LFM3 the drafter with 15 tokens
          llama.cpp-plain  without a drafter
          llama.cpp-ngram  guesses what followed the last three tokens earlier in the text
+         magnitude     a `magnitude serve` that is running already, MAGNITUDE its address, with
+                       the model file in one of its folders. LFM3 only: it cannot use this drafter,
+                       and has no Qwen3 or Gemma 3
          neuralsplice  llama.cpp-plain behind the front door of neuralsplice, SPLICE_DOOR
 
 Greedy decoding, one engine at a time, each prompt from an empty cache. Every program first
@@ -73,6 +76,8 @@ def ollama(model, plain, file, runs, most):
     def ask(text, most=most):
         return post("chat", body | dict(messages=[dict(role="user", content=text)], options=options | dict(num_predict=most)))
 
+    ask("Hello", 1)
+    full_speed(OLLAMA_PID)
     warm_up(ask)
     rows = []
     for i, prompt in enumerate(p for p in file.read_text(encoding="utf8").splitlines() if p.strip()):
@@ -85,13 +90,53 @@ def ollama(model, plain, file, runs, most):
     return rows
 
 
-def full_speed(process):
+def full_speed(program):
     """Windows slows programs in the background down. KVLM switches that off for itself, so do
-    the same for the others that are started here."""
+    the same for the others, given by process id or name, and for the programs that they start."""
     if os.name != "nt" or os.environ.get("SLOWED"):
         return
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.restype = kernel.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_ulong), ("usage", ctypes.c_ulong), ("pid", ctypes.c_ulong), ("heap", ctypes.c_size_t),
+                    ("module", ctypes.c_ulong), ("threads", ctypes.c_ulong), ("parent", ctypes.c_ulong), ("priority", ctypes.c_long),
+                    ("flags", ctypes.c_ulong), ("name", ctypes.c_char * 260)]
+
+    parents, names, entry = {}, {}, Entry(size=ctypes.sizeof(Entry))
+    snapshot = ctypes.c_void_p(kernel.CreateToolhelp32Snapshot(2, 0))
+    more = kernel.Process32First(snapshot, ctypes.byref(entry))
+    while more:
+        parents[entry.pid], names[entry.pid] = entry.parent, entry.name.decode(errors="replace")
+        more = kernel.Process32Next(snapshot, ctypes.byref(entry))
+    kernel.CloseHandle(snapshot)
+    family = {program} if isinstance(program, int) else {pid for pid, name in names.items() if name == program}
+    while new := {child for child, parent in parents.items() if parent in family} - family:
+        family |= new
     state = (ctypes.c_ulong * 3)(1, 1 | 4, 0)
-    ctypes.windll.kernel32.SetProcessInformation(ctypes.c_void_p(int(process._handle)), 4, state, 12)
+    for one in family:
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x200, False, one))
+        kernel.SetProcessInformation(handle, 4, state, 12)
+        kernel.CloseHandle(handle)
+
+
+@contextlib.contextmanager
+def own_ollama():
+    """A second Ollama beside the user's, on a port of its own and with the same models."""
+    env = dict(os.environ, OLLAMA_HOST="127.0.0.1:11602", OLLAMA_NOPRUNE="1")
+    process = subprocess.Popen(["ollama", "serve"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    global OLLAMA, OLLAMA_PID
+    OLLAMA, OLLAMA_PID = "http://127.0.0.1:11602/api/", process.pid
+    try:
+        for _ in range(120):
+            with contextlib.suppress(OSError):
+                urllib.request.urlopen(OLLAMA + "version", timeout=1)
+                break
+            time.sleep(0.25)
+        yield
+    finally:
+        process.terminate()
+        process.wait()
 
 
 @contextlib.contextmanager
@@ -114,7 +159,7 @@ def llama_server(model, plain, extra=()):
     if cuda.exists():
         env |= dict(PATH=f"{cuda};{server.parent};{env['PATH']}", GGML_BACKEND_PATH=str(cuda / "ggml-cuda.dll"))
     process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    full_speed(process)
+    full_speed(process.pid)
     try:
         for _ in range(240):
             try:
@@ -179,6 +224,29 @@ def llama(model, plain, file, runs, most, extra=(), splice=False):
         return rows
 
 
+def magnitude(model, plain, file, runs, most):
+    url = os.environ.get("MAGNITUDE", "http://127.0.0.1:10111") + "/inference/v1/"
+    listed = json.load(urllib.request.urlopen(url + "models", timeout=10))["data"]
+    name = next(m["id"] for m in listed if model == LFM and "lfm3" in m["id"])
+
+    def ask(text, most=most):
+        body = dict(model=name, messages=[dict(role="user", content=text)], temperature=0, max_tokens=most, cache_prompt=False)
+        request = urllib.request.Request(url + "chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(request, timeout=300))["timings"]
+
+    ask("Hello", 1)
+    full_speed("magnitude-service.exe")
+    warm_up(ask)
+    rows = []
+    for i, prompt in enumerate(p for p in file.read_text(encoding="utf8").splitlines() if p.strip()):
+        for run in range(runs):
+            t = ask(prompt.replace("\\n", "\n"))
+            # As with Ollama, only the first run reads the whole prompt.
+            whole = (t["cache_n"] + t["prompt_n"], rows[-1][2] if run else t["prompt_ms"] / 1e3)
+            rows.append((i, *whole, t["predicted_n"], t["predicted_ms"] / 1e3))
+    return rows
+
+
 def median(rows, seconds):
     """The run with the median time, for every prompt."""
     for i in sorted({r[0] for r in rows}):
@@ -222,21 +290,22 @@ if __name__ == "__main__":
     ap.add_argument("--json", type=Path)
     a = ap.parse_args()
     results = {}
-    for model in a.models:
-        for name in a.sets:
-            for engine in a.engines:
-                other = {"llama.cpp-ngram": llama_ngram, "neuralsplice": neuralsplice}
-                run = other.get(engine) or (kvlm if engine.startswith("kvlm") else llama if engine.startswith("llama") else ollama)
-                with Memory() as memory:
-                    rows = run(model, engine.endswith("plain"), HERE / f"{name}.txt", a.runs, a.max)
-                first = sorted(r[2] for r in median(rows, 2))
-                each = [r[3] / r[4] for r in median(rows, 4)]
-                r = dict(writing=speed(rows, 3, 4), reading=speed(rows, 1, 2), first_token=first[len(first) // 2],
-                         memory=memory.most, each=each, rows=rows)
-                results[f"{model} {name} {engine}"] = r
-                print(f"{model:11} {name:6} {engine:15} writing {r['writing']:6.1f} tok/s   reading {r['reading']:7.0f} tok/s   "
-                      f"first token {r['first_token'] * 1000:5.0f} ms   memory {r['memory']:5} MB   "
-                      + " ".join(f"{x:.0f}" for x in each), flush=True)
-                if a.json:
-                    old = json.loads(a.json.read_text()) if a.json.exists() else {}
-                    a.json.write_text(json.dumps(old | results))
+    with own_ollama():
+        for model in a.models:
+            for name in a.sets:
+                for engine in a.engines:
+                    other = {"llama.cpp-ngram": llama_ngram, "neuralsplice": neuralsplice, "magnitude": magnitude}
+                    run = other.get(engine) or (kvlm if engine.startswith("kvlm") else llama if engine.startswith("llama") else ollama)
+                    with Memory() as memory:
+                        rows = run(model, engine.endswith("plain"), HERE / f"{name}.txt", a.runs, a.max)
+                    first = sorted(r[2] for r in median(rows, 2))
+                    each = [r[3] / r[4] for r in median(rows, 4)]
+                    r = dict(writing=speed(rows, 3, 4), reading=speed(rows, 1, 2), first_token=first[len(first) // 2],
+                             memory=memory.most, each=each, rows=rows)
+                    results[f"{model} {name} {engine}"] = r
+                    print(f"{model:11} {name:6} {engine:15} writing {r['writing']:6.1f} tok/s   reading {r['reading']:7.0f} tok/s   "
+                          f"first token {r['first_token'] * 1000:5.0f} ms   memory {r['memory']:5} MB   "
+                          + " ".join(f"{x:.0f}" for x in each), flush=True)
+                    if a.json:
+                        old = json.loads(a.json.read_text()) if a.json.exists() else {}
+                        a.json.write_text(json.dumps(old | results))
