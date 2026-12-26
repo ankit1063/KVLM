@@ -61,7 +61,7 @@ fn origin(t: u32) -> u32 {
 // The 64 lanes of a scan each sum four of the values over one share of every tile.
 const COPIES: u32 = 64u / QUADS;
 
-fn slot(part: u32, t: u32, head: u32) -> u32 { return ((part * 16u + t) * p.heads + head) * 72u; }
+fn slot(part: u32, t: u32, head: u32) -> u32 { return ((part * ROOM + t) * p.heads + head) * 72u; }
 
 //#if COMBINE
 var<workgroup> mags: array<f32, QUADS>;

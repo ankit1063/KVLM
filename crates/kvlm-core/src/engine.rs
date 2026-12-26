@@ -628,9 +628,13 @@ impl Engine {
         let mut mark = Instant::now();
         loop {
             while queue.len() < IN_FLIGHT {
-                let pass = if policy.draft(&self.cached) { Pass::Speculate } else { Pass::Decode };
+                let pass = match policy.draft(&self.cached) {
+                    true if policy.flowing() => Pass::SpeculateLong,
+                    true => Pass::Speculate,
+                    false => Pass::Decode,
+                };
                 // Worst case: everything queued is accepted in full.
-                let ahead = (queue.len() + 2) * self.model.block();
+                let ahead = (queue.len() + 2) * self.model.longest_block();
                 if self.model.reserve(self.cached.len() + ahead).is_err() {
                     break;
                 }
@@ -649,14 +653,14 @@ impl Engine {
             let gained = step % 256;
             run.stats.copied += step / 256;
             (read_len, read_cycles) = (head.out_len, head.cycles);
-            self.written = self.written.max(head.past as usize + self.model.block());
+            self.written = self.written.max(head.past as usize + self.model.longest_block());
 
             policy.observe(pass, gained, mark.elapsed().as_secs_f64());
             mark = Instant::now();
             run.count(pass, gained);
             if !run.push(self, &ids) {
                 // Steps still in flight only touch positions past the end of the reply.
-                self.written += queue.len() * self.model.block();
+                self.written += queue.len() * self.model.longest_block();
                 for (rb, _) in queue {
                     self.finish_step(&rb)?;
                     self.readbacks.push(rb);
@@ -810,7 +814,7 @@ struct Run<'a> {
 impl Run<'_> {
     fn count(&mut self, pass: Pass, gained: usize) {
         let s = &mut self.stats;
-        if matches!(pass, Pass::Speculate | Pass::SpeculateSample) {
+        if matches!(pass, Pass::Speculate | Pass::SpeculateLong | Pass::SpeculateSample) {
             s.rounds += 1;
             s.accepted += gained - 1;
             if s.histogram.len() <= gained {
@@ -899,13 +903,19 @@ impl Policy {
         }
     }
 
+    /// Copies hold so well that a longer one pays.
+    fn flowing(&self) -> bool {
+        self.repeats.as_ref().is_some_and(|r| r.flowing)
+    }
+
     fn observe(&mut self, pass: Pass, gained: usize, seconds: f64) {
         let ema = |old: &mut f64, new: f64, k: f64| *old = if *old == 0.0 { new } else { *old + k * (new - *old) };
-        let round = matches!(pass, Pass::Speculate | Pass::SpeculateSample);
+        let round = matches!(pass, Pass::Speculate | Pass::SpeculateLong | Pass::SpeculateSample);
         // With queued steps, the time between two results only means something when both
         // steps were of the same kind.
         let same = self.last.replace(pass) == Some(pass);
-        if same || self.repeats.is_some() {
+        // Long rounds only follow full ones, which pay anyway.
+        if (same || self.repeats.is_some()) && pass != Pass::SpeculateLong {
             ema(if round { &mut self.cost_round } else { &mut self.cost_plain }, seconds, 0.1);
         }
         if !round {
@@ -941,6 +951,10 @@ impl Policy {
 
 /// Shortest repeats, in tokens, of the four classes that [`Repeats`] keeps apart.
 const CLASSES: [usize; 4] = [SHORTEST_COPY_ALONE as usize, 5, 8, 16];
+/// One more class: rounds right after a copy that broke off, which resume it. See copy.wgsl.
+const RESUMED: usize = CLASSES.len();
+/// So many rounds may try to.
+const RESUME_TRIES: usize = 6;
 
 /// Speculation for models without a drafter: when the end of the text has appeared before, try
 /// what followed it then.
@@ -954,7 +968,11 @@ struct Repeats {
     /// Where every run of three tokens last ended, and how much of the text is in there.
     ends: HashMap<[u32; CLASSES[0]], usize>,
     known: usize,
-    classes: [Class; CLASSES.len()],
+    classes: [Class; CLASSES.len() + 1],
+    /// Rounds left that may resume the last copy.
+    resume: usize,
+    /// The last round kept a whole block.
+    flowing: bool,
     /// Classes of the rounds that have not been observed yet.
     pending: VecDeque<usize>,
 }
@@ -994,7 +1012,14 @@ impl Repeats {
     /// `price` is the cost of a round in plain steps.
     fn draft(&mut self, text: &[u32], price: f64, always: bool) -> bool {
         let n = self.repeated(text);
-        let Some(class) = CLASSES.iter().rposition(|&least| n >= least) else { return false };
+        let class = match CLASSES.iter().rposition(|&least| n >= least) {
+            Some(class) => class,
+            None if self.resume > 0 => {
+                self.resume -= 1;
+                RESUMED
+            }
+            None => return false,
+        };
         let c = &mut self.classes[class];
         if !always {
             if c.skip > 0 {
@@ -1013,10 +1038,12 @@ impl Repeats {
     }
 
     fn observe(&mut self, gained: usize) {
+        self.flowing = gained >= 16;
         let Some(class) = self.pending.pop_front() else { return };
         let c = &mut self.classes[class];
         c.gain += 0.2 * (gained as f64 - c.gain);
         if gained > 4 {
+            self.resume = RESUME_TRIES;
             c.backoff = 4;
         }
     }

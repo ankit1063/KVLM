@@ -59,6 +59,8 @@ pub(crate) const SHORTEST_COPY: u32 = 8;
 pub(crate) const SHORTEST_COPY_ALONE: u32 = 3;
 /// Tokens per block, the last verified one included, for models without a drafter.
 const COPY_BLOCK: usize = TILE as usize;
+/// The same while copies hold. Such a round takes a third longer than one of `COPY_BLOCK`.
+const LONG_COPY: usize = 2 * COPY_BLOCK;
 
 /// Element format of the attention cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -195,9 +197,10 @@ fn position_pairs(seen: u32) -> u32 {
 }
 
 impl Scan {
-    fn steps(&self, t: u32, reach: u32, mut run: impl FnMut(&Stage, [u32; 3])) {
+    fn steps(&self, t: u32, reach: u32, exact: bool, mut run: impl FnMut(&Stage, [u32; 3])) {
+        let many = t > TILE && !exact;
         if let Some(u) = &self.units
-            && t > TILE
+            && many
             && (u.wide.is_some() || reach <= TILED_CONTEXT as u32)
         {
             let seen = reach.min(self.window.saturating_add(MAX_BATCH as u32 + 16));
@@ -219,7 +222,7 @@ impl Scan {
             }
             return run(&self.combine_whole, [t, self.heads, 1]);
         }
-        let (scan, combine, n) = if t > TILE {
+        let (scan, combine, n) = if many {
             (&self.many, &self.combine_whole, 1)
         } else {
             let n = parts(reach, self.window, self.slots, self.heads);
@@ -248,17 +251,20 @@ fn parts(reach: u32, window: u32, slots: u32, heads: u32) -> u32 {
 }
 
 impl Op {
-    /// `reach` is an upper bound for the context length, this batch included.
-    fn record(&self, pass: &mut wgpu::ComputePass, t: u32, reach: u32) {
-        self.steps(t, reach, |stage, size| stage.dispatch(pass, size));
+    /// `reach` is an upper bound for the context length, this batch included. With `exact` the
+    /// result has the same bits as with one token at a time, whatever `t` is.
+    fn record(&self, pass: &mut wgpu::ComputePass, t: u32, reach: u32, exact: bool) {
+        self.steps(t, reach, exact, |stage, size| stage.dispatch(pass, size));
     }
 
     /// Every dispatch of the op with its size in workgroups.
-    fn steps(&self, t: u32, reach: u32, mut run: impl FnMut(&Stage, [u32; 3])) {
+    fn steps(&self, t: u32, reach: u32, exact: bool, mut run: impl FnMut(&Stage, [u32; 3])) {
         if let Some(scan) = &self.scan {
-            return scan.steps(t, reach, run);
+            return scan.steps(t, reach, exact, run);
         }
-        let v = self.shapes.iter().find(|v| t <= v.max_batch).expect("the last shape takes any batch");
+        // Shapes for up to `TILE` tokens agree to the bit, and take more in several workgroups.
+        let like = if exact { t.min(TILE) } else { t };
+        let v = self.shapes.iter().find(|v| like <= v.max_batch).expect("the last shape takes any batch");
         let (x, y) = match self.dims {
             Dims::Groups(g) => (g.div_ceil(v.shared), t.div_ceil(v.tile)),
             Dims::Across(g) => (t.div_ceil(v.tile), g),
@@ -414,6 +420,8 @@ struct Graph {
     head_all: Vec<Op>,
     accept_one: Vec<Op>,
     accept_block: Vec<Op>,
+    /// For `LONG_COPY` tokens: the last part of the search, then accepting greedily or by choice.
+    long: Option<[Vec<Op>; 3]>,
     /// The same, but they draw a token at random.
     choose_one: Vec<Op>,
     choose_block: Vec<Op>,
@@ -478,6 +486,8 @@ pub enum Pass {
     Decode,
     /// Draft a block, verify it with the target and commit what matches.
     Speculate,
+    /// The same with a copied draft of twice the length, for models without a drafter.
+    SpeculateLong,
     /// Only the drafting part of `Speculate`, for profiling.
     Draft,
     /// Draft and verify, but leave acceptance to the CPU (used when sampling).
@@ -626,7 +636,7 @@ impl GpuModel {
         let q_width = (cfg.attn.heads * d) as u64;
         let x_blocks = cfg.ffn.max(cfg.hidden).max(q_width as usize).div_ceil(32).next_multiple_of(64) as u64;
         let most_blocks = x_blocks.max(draft.as_ref().map_or(0, |d| d.fc.blocks as u64));
-        let rows = draft.as_ref().map_or(COPY_BLOCK, |d| d.cfg.block) as u64;
+        let rows = draft.as_ref().map_or(LONG_COPY, |d| d.cfg.block) as u64;
         // Batched products round the row count up to a whole tile.
         let rows = rows.next_multiple_of(TILE as u64);
         let vocab = head.groups as u64 * 32;
@@ -660,7 +670,7 @@ impl GpuModel {
             plan: sc("drafter plan", MAX_DRAFT_STEPS as u64 * 12),
             sizes: sc("drafter sizes", MAX_DRAFT_STEPS as u64 * 12),
             cand: sc("candidates", rows * TOP_K as u64 * 8),
-            parts: sc("attention parts", (MAX_PARTS * TILE * 72 * 16) as u64 * most_heads),
+            parts: sc("attention parts", (MAX_PARTS * 72 * 16) as u64 * rows * most_heads),
             query_tiles: sc("query tiles", if gpu.matrix_units { b * q_width * 2 } else { 0 }),
             key_tiles: sc("key tiles", 0),
             value_tiles: sc("value tiles", 0),
@@ -718,6 +728,10 @@ impl GpuModel {
     /// Tokens per drafted block, anchor included.
     pub fn block(&self) -> usize {
         self.draft.as_ref().map_or(COPY_BLOCK, |d| d.cfg.block)
+    }
+    /// The most tokens that one round of decoding can add.
+    pub fn longest_block(&self) -> usize {
+        if self.has_draft() { self.block() } else { LONG_COPY }
     }
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -1171,6 +1185,8 @@ impl GpuModel {
                         ("COMBINE", combine as u32),
                         ("SPLIT", split as u32),
                         ("TOKENS", tokens),
+                        // Tokens per stretch in `parts`.
+                        ("ROOM", self.longest_block().next_multiple_of(TILE as usize) as u32),
                         ("LEAST_STRETCH", least_stretch(heads)),
                     ],
                 ]
@@ -1432,7 +1448,7 @@ impl GpuModel {
         g.head_all = vec![final_norm(0), head("head", &s.seen)];
         let alone = self.draft.is_none();
         let shortest = if alone { SHORTEST_COPY_ALONE } else { SHORTEST_COPY };
-        let copy = |search: u32, bufs: &[(u32, &Buf)]| {
+        let copy = |search: u32, block: u32, bufs: &[(u32, &Buf)]| {
             let defs = [("SEARCH", search), ("BLOCK", block), ("SHORTEST", shortest), ("ALONE", alone as u32)];
             Op {
                 label: "copy search",
@@ -1442,7 +1458,12 @@ impl GpuModel {
             }
         };
         let find = [(0, &s.state), (1, &s.history), (2, &s.found)];
-        g.copy = vec![copy(1, &find), copy(0, &[&find[..], &[(3, &s.plan), (4, &s.sizes)]].concat())];
+        let write = [&find[..], &[(3, &s.plan), (4, &s.sizes)]].concat();
+        g.copy = vec![copy(1, block, &find), copy(0, block, &write)];
+        g.long = alone.then(|| {
+            let n = LONG_COPY as u32;
+            [vec![copy(1, n, &find), copy(0, n, &write)], vec![accept(n, false)], vec![topk(TOP_K as u32), accept(n, true)]]
+        });
 
         // --- drafter ------------------------------------------------------------------
         if let Some(d) = &self.draft {
@@ -1635,6 +1656,13 @@ impl GpuModel {
                 add(&mut seq, &g.inject, n);
                 add(&mut seq, &g.sample_topk, n);
             }
+            Pass::SpeculateLong => {
+                let [_, accept, choose] = g.long.as_ref().expect("only without a drafter");
+                let n = LONG_COPY as u32;
+                target(g, &mut seq, n, g.target.len());
+                add(&mut seq, &g.head_all, n);
+                add(&mut seq, if self.choosing { choose } else { accept }, n);
+            }
             Pass::Speculate | Pass::SpeculateSample => {
                 if !self.copying {
                     add(&mut seq, &g.draft, block);
@@ -1653,19 +1681,20 @@ impl GpuModel {
             }
             marks += 1;
         };
-        let copying = self.copying && matches!(what, Pass::Speculate | Pass::SpeculateSample);
+        let long = what == Pass::SpeculateLong;
+        let copying = long || self.copying && matches!(what, Pass::Speculate | Pass::SpeculateSample);
         if copying {
             self.plan_draft(reach);
         }
         let mut pass = enc.begin_compute_pass(&Default::default());
         if copying {
-            for op in &g.copy {
-                op.record(&mut pass, 1, reach);
+            for op in if long { &g.long.as_ref().unwrap()[0] } else { &g.copy } {
+                op.record(&mut pass, 1, reach, false);
                 mark(&mut pass, op.label);
             }
             let mut i = 0;
             for op in &g.draft {
-                op.steps(block, reach, |stage, _| {
+                op.steps(block, reach, false, |stage, _| {
                     stage.dispatch_sized(&mut pass, &self.s.sizes, i);
                     i += 1;
                 });
@@ -1673,7 +1702,7 @@ impl GpuModel {
             }
         }
         for (op, t) in &seq {
-            op.record(&mut pass, *t, reach);
+            op.record(&mut pass, *t, reach, long);
             mark(&mut pass, op.label);
         }
     }
@@ -1683,7 +1712,7 @@ impl GpuModel {
     fn plan_draft(&self, reach: u32) {
         let mut plan: Vec<[u32; 3]> = vec![];
         for op in &self.graph.draft {
-            op.steps(self.block() as u32, reach, |_, size| plan.push(size));
+            op.steps(self.block() as u32, reach, false, |_, size| plan.push(size));
         }
         assert!(plan.len() <= MAX_DRAFT_STEPS);
         let mut last = self.planned.lock().unwrap();
@@ -1703,7 +1732,7 @@ impl GpuModel {
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         let mut pass = enc.begin_compute_pass(&Default::default());
         for op in &self.graph.target[..end] {
-            op.record(&mut pass, n as u32, self.reach as u32);
+            op.record(&mut pass, n as u32, self.reach as u32, false);
         }
         drop(pass);
         self.gpu.queue.submit([enc.finish()]);

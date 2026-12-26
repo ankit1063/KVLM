@@ -119,7 +119,7 @@ impl GpuModel {
                 enc.copy_buffer_to_buffer(visits.long.raw(), at, self.s.h.raw(), 0, bytes);
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 for op in &self.graph.visits[guest] {
-                    op.record(&mut pass, size as u32, self.reach as u32);
+                    op.record(&mut pass, size as u32, self.reach as u32, false);
                 }
                 drop(pass);
                 enc.copy_buffer_to_buffer(self.s.h.raw(), 0, visits.long.raw(), at, bytes);
