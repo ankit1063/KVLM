@@ -15,6 +15,8 @@ Get the latest version from [Releases](https://github.com/ankit1063/KVLM/release
 | Windows 10 or 11 | `kvlm-windows-x86_64.zip` | An NVIDIA, AMD or Intel GPU with a current driver (Vulkan) and about 2 GB of free graphics memory |
 | Mac with Apple silicon | the `.dmg` file | macOS 13 or later |
 
+The Mac app is built automatically and has not been tried on a real Mac yet.
+
 Unpack or open it and start KVLM. On first start the app downloads the model (1.28 GB) from Hugging Face. After that it works offline, and nothing you type leaves your computer.
 
 The downloads are not signed with a paid developer certificate, so both systems warn you the first time. On Windows choose **More info**, then **Run anyway**. On a Mac open **System Settings, Privacy & Security** and choose **Open Anyway**.
@@ -132,15 +134,13 @@ These networks do not make the language model faster. The Rust version gave the 
 
 ## What was tested
 
-| | Windows, NVIDIA RTX 4070 | Windows, Intel UHD | Apple silicon |
-| --- | --- | --- | --- |
-| App opens and answers | Yes | Not tested | Not tested |
-| Engine writes correct text | Yes | Yes | Not yet confirmed |
-| Speculative text equals plain text (greedy) | 18 of 18 replies | 1 of 1 | 1 of 1 |
-| Speed measured | Yes | 41 tokens per second in one short reply | Not on a real Mac |
-| Local server | Yes | Not tested | Not tested |
-
-The Apple silicon column comes from one of GitHub's virtual Macs. Its virtual GPU wrote 27 tokens per second, which says little about a real Mac. Nobody has opened the Mac app yet.
+| | Windows, NVIDIA RTX 4070 | Windows, Intel UHD |
+| --- | --- | --- |
+| App opens and answers | Yes | Not tested |
+| Engine writes correct text | Yes | Yes |
+| Speculative text equals plain text (greedy) | 18 of 18 replies | 1 of 1 |
+| Speed measured | Yes | 41 tokens per second in one short reply |
+| Local server | Yes | Not tested |
 
 The tokenizer agrees with llama.cpp on 841 of 842 test texts. The one difference is on purpose: a `<think>` typed by the user stays plain text. AMD GPUs have not been tested.
 
