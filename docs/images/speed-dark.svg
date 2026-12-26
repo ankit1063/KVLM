@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 518" width="880" height="518" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img" aria-label="Writing speed in tokens per second for six models in KVLM, Ollama and llama.cpp. The table below has the same numbers.">
+<rect width="880" height="518" rx="8" fill="#0d1117"/>
+<text x="24" y="34" font-size="17" font-weight="600" fill="#efefef">Writing speed, tokens per second</text>
+<text x="24" y="56" font-size="13" fill="#9c9c9c">40 questions, laptop RTX 4070. Longer is faster.</text>
+<rect x="558" y="23" width="12" height="12" rx="3" fill="#338ced"/><text x="576" y="34" font-size="13" fill="#efefef">KVLM</text>
+<rect x="650" y="23" width="12" height="12" rx="3" fill="#e76624"/><text x="668" y="34" font-size="13" fill="#efefef">Ollama</text>
+<rect x="742" y="23" width="12" height="12" rx="3" fill="#00a888"/><text x="760" y="34" font-size="13" fill="#efefef">llama.cpp</text>
+<line x1="120.0" x2="120.0" y1="84" y2="478" stroke="#30363d"/><text x="120.0" y="495" font-size="12" text-anchor="middle" fill="#9c9c9c">0</text>
+<line x1="295.0" x2="295.0" y1="84" y2="478" stroke="#30363d"/><text x="295.0" y="495" font-size="12" text-anchor="middle" fill="#9c9c9c">100</text>
+<line x1="470.0" x2="470.0" y1="84" y2="478" stroke="#30363d"/><text x="470.0" y="495" font-size="12" text-anchor="middle" fill="#9c9c9c">200</text>
+<line x1="645.0" x2="645.0" y1="84" y2="478" stroke="#30363d"/><text x="645.0" y="495" font-size="12" text-anchor="middle" fill="#9c9c9c">300</text>
+<line x1="820.0" x2="820.0" y1="84" y2="478" stroke="#30363d"/><text x="820.0" y="495" font-size="12" text-anchor="middle" fill="#9c9c9c">400</text>
+<text x="108" y="118.0" font-size="13" text-anchor="end" fill="#efefef">LFM3 1.7B</text>
+<path d="M120.0 92H760.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#338ced"/>
+<text x="771.2" y="102.5" font-size="12" fill="#efefef" font-weight="600">368</text>
+<path d="M120.0 107H573.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#e76624"/>
+<text x="584.3" y="117.5" font-size="12" fill="#9c9c9c">261</text>
+<path d="M120.0 122H534.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#00a888"/>
+<text x="545.8" y="132.5" font-size="12" fill="#9c9c9c">239</text>
+<text x="108" y="185.0" font-size="13" text-anchor="end" fill="#efefef">Qwen3 1.7B</text>
+<path d="M120.0 159H407.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#338ced"/>
+<text x="418.4" y="169.5" font-size="12" fill="#efefef" font-weight="600">166</text>
+<path d="M120.0 174H407.1a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#e76624"/>
+<text x="418.1" y="184.5" font-size="12" fill="#9c9c9c">166</text>
+<path d="M120.0 189H407.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#00a888"/>
+<text x="418.0" y="199.5" font-size="12" fill="#9c9c9c">166</text>
+<text x="108" y="252.0" font-size="13" text-anchor="end" fill="#efefef">Gemma 3 1B</text>
+<path d="M120.0 226H482.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#338ced"/>
+<text x="493.6" y="236.5" font-size="12" fill="#efefef" font-weight="600">209</text>
+<path d="M120.0 241H478.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#e76624"/>
+<text x="489.5" y="251.5" font-size="12" fill="#9c9c9c">207</text>
+<path d="M120.0 256H479.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#00a888"/>
+<text x="490.3" y="266.5" font-size="12" fill="#9c9c9c">208</text>
+<text x="108" y="319.0" font-size="13" text-anchor="end" fill="#efefef">Qwen3 4B</text>
+<path d="M120.0 293H308.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#338ced"/>
+<text x="319.3" y="303.5" font-size="12" fill="#efefef" font-weight="600">110</text>
+<path d="M120.0 308H259.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#e76624"/>
+<text x="270.5" y="318.5" font-size="12" fill="#9c9c9c">82</text>
+<path d="M120.0 323H259.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#00a888"/>
+<text x="270.4" y="333.5" font-size="12" fill="#9c9c9c">82</text>
+<text x="108" y="386.0" font-size="13" text-anchor="end" fill="#efefef">Gemma 3 4B</text>
+<path d="M120.0 360H260.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#338ced"/>
+<text x="271.0" y="370.5" font-size="12" fill="#efefef" font-weight="600">82</text>
+<path d="M120.0 375H256.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#e76624"/>
+<text x="267.8" y="385.5" font-size="12" fill="#9c9c9c">80</text>
+<path d="M120.0 390H256.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#00a888"/>
+<text x="267.7" y="400.5" font-size="12" fill="#9c9c9c">80</text>
+<text x="108" y="453.0" font-size="13" text-anchor="end" fill="#efefef">Qwen3 8B</text>
+<path d="M120.0 427H329.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#338ced"/>
+<text x="340.0" y="437.5" font-size="12" fill="#efefef" font-weight="600">122</text>
+<path d="M120.0 442H198.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#e76624"/>
+<text x="209.4" y="452.5" font-size="12" fill="#9c9c9c">47</text>
+<path d="M120.0 457H198.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H120.0z" fill="#00a888"/>
+<text x="209.3" y="467.5" font-size="12" fill="#9c9c9c">47</text>
+</svg>

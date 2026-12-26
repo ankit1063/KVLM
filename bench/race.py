@@ -6,10 +6,11 @@
     python bench/race.py draw race.json race.gif       needs Pillow and ffmpeg
 
 The engines are asked through their streaming APIs, one after the other, so that each has the
-GPU to itself, and all of them at full speed: Windows slows background programs otherwise. Each answers a long warm-up question first, then the prompt RUNS times with
-another question in between, and the run with the median time is shown. The replay keeps the
-time at which every piece of text arrived. The tokens per second at the end are the engine's
-own figure; until then they are estimated from the share of the text that has arrived.
+GPU to itself, and all of them at full speed: Windows slows background programs otherwise. Each
+answers a long warm-up question first, then the prompt RUNS times with another question in
+between, and the run with the median time is shown. The replay keeps the time at which every
+piece of text arrived. The tokens per second at the end are the engine's own figure; until
+then they are estimated from the share of the text that has arrived.
 """
 
 import json, subprocess, sys, time, urllib.request
@@ -33,16 +34,15 @@ def engines(model, ollama=None, options=None, notes=("drafts copied from earlier
             dict(name="Ollama", note=notes[2], model=ollama or model, options=options or {})]
 
 
-# Always the first prompt of a benchmark set, whichever engine it suits.
-# Copied drafts help KVLM most when text is edited, so only one of the races is an edit.
+# Always the first question of the benchmark, whichever engine it suits.
 LAPTOP = ", 4 bits, on a laptop RTX 4070"
 RACES = {
     "chat": dict(title="LFM3 1.7B" + LAPTOP, prompt=first_prompt("short.txt"),
                  engines=engines(LFM, "kvlm-lfm3-q4-draft", dict(draft_num_predict=15),
                                  ("DFlash 2 drafts, 8-bit cache", "DFlash 2 drafts of 15 tokens", "DFlash 2 drafts of 15 tokens"))),
     "qwen1.7b": dict(title="Qwen3 1.7B" + LAPTOP, prompt=first_prompt("short.txt"), engines=engines("qwen3:1.7b")),
-    "qwen4b": dict(title="Qwen3 4B" + LAPTOP, prompt=first_prompt("edits.txt"),
-                   engines=engines("qwen3:4b", notes=("DFlash 2 drafts and copied text", "its normal settings, no drafter", "its normal settings, no drafter"))),
+    "qwen4b": dict(title="Qwen3 4B" + LAPTOP, prompt=first_prompt("short.txt"),
+                   engines=engines("qwen3:4b", notes=("DFlash 2 drafts", "its normal settings, no drafter", "its normal settings, no drafter"))),
     "gemma4b": dict(title="Gemma 3 4B" + LAPTOP, prompt=first_prompt("short.txt"), engines=engines("gemma3:4b")),
 }
 
@@ -90,7 +90,7 @@ def run(e, prompt):
     runs = []
     for _ in range(RUNS):
         ask(e, "Count from one to twenty.", 60)
-        runs.append(ask(e, prompt, 2000))
+        runs.append(ask(e, prompt, 1000))
     return sorted(runs, key=lambda r: r["pieces"][-1][0])[RUNS // 2]
 
 
