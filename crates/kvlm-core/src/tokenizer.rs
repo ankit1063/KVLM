@@ -1,7 +1,7 @@
 //! Tokenizers read from GGUF metadata: byte-level BPE, and SentencePiece as Gemma and the older
 //! Llama and Mistral models use it.
 
-use crate::chat::ChatFormat;
+use crate::chat::{ChatFormat, Thinks};
 use crate::gguf::{Gguf, Value};
 use anyhow::{Context, Result, bail, ensure};
 use fancy_regex::Regex;
@@ -155,13 +155,22 @@ impl Tokenizer {
             ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<end_of_turn>"];
         ends.extend(special.iter().filter(|(t, _)| ENDS.contains(&t.as_str())).map(|s| s.1));
         ensure!(!ends.is_empty(), "the file does not say which token ends a reply");
-        let format = ChatFormat::detect(arch, |t| special.iter().any(|(s, _)| s == t));
+        let format = ChatFormat::detect(arch, text("tokenizer.chat_template"), |t| special.iter().any(|(s, _)| s == t));
         Ok(Self { pieces, special, is_control, method, whole, bos, ends, format })
     }
 
     /// Whether the model can reason in `<think>` tags before it answers.
-    pub fn thinks(&self) -> bool {
-        self.format.is_some_and(ChatFormat::thinks)
+    pub fn thinks(&self) -> Thinks {
+        self.format.map_or(Thinks::Never, ChatFormat::thinks)
+    }
+
+    /// Whether a reply will start with reasoning if the user would like that or not.
+    pub fn reasons(&self, wanted: bool) -> bool {
+        match self.thinks() {
+            Thinks::Never => false,
+            Thinks::OnRequest => wanted,
+            Thinks::Always => true,
+        }
     }
 
     /// Whether a token ends the reply.

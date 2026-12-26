@@ -24,7 +24,7 @@ const TILE: u32 = 16;
 const CONV_SLOTS: usize = MAX_BATCH + 32;
 
 /// Positions the rotary table covers, less one batch.
-const CONTEXT_LIMIT: usize = 1280 * 256 - 256 * 256;
+pub(crate) const CONTEXT_LIMIT: usize = 1280 * 256 - 256 * 256;
 /// Room for the sizes of all dispatches of the drafter.
 const MAX_DRAFT_STEPS: usize = 128;
 /// The longest context whose decoded keys and values are kept as tiles while a prompt is read

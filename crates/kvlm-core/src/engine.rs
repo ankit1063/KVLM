@@ -158,10 +158,6 @@ impl Engine {
     pub fn kv_precision(&self) -> KvPrecision {
         self.model.kv_precision()
     }
-    /// Whether the model can reason before it answers.
-    pub fn thinks(&self) -> bool {
-        self.tokenizer.thinks()
-    }
     /// The longest conversation this model and engine can hold.
     pub fn context_limit(&self) -> usize {
         self.model.context_limit()

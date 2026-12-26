@@ -1,6 +1,6 @@
-//! Tool calls, written the way LFM3's chat template writes them.
+//! Tool calls, written the way the chat templates of LFM3 and Qwen3 write them.
 //!
-//! The model sees the tools as JSON at the end of the system message, and calls one with
+//! The model sees the tools as JSON at the end of the system message. LFM3 calls one with
 //!
 //! ```text
 //! <tool_call>
@@ -11,13 +11,39 @@
 //! </function>
 //! </tool_call>
 //! ```
+//!
+//! and Qwen3 with
+//!
+//! ```text
+//! <tool_call>
+//! {"name": "name", "arguments": {"city": "Paris"}}
+//! </tool_call>
+//! ```
 
 use anyhow::{Context, Result};
-use kvlm_core::chat::{Message, Role};
+use kvlm_core::chat::{ChatFormat, Message, Role};
 use serde_json::{Map, Value, json};
 
 pub const START: &str = "<tool_call>";
 pub const END: &str = "</tool_call>";
+
+/// How a model calls tools.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Style {
+    Tags,
+    Json,
+}
+
+impl Style {
+    /// `None` for models that were not trained on a format KVLM knows.
+    pub fn of(format: Option<ChatFormat>) -> Option<Self> {
+        match format? {
+            ChatFormat::Lfm => Some(Self::Tags),
+            ChatFormat::ChatMl { .. } => Some(Self::Json),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
@@ -45,7 +71,7 @@ impl Tools {
     }
 
     /// Add the list of tools to the system message, or make one.
-    pub fn announce(&self, messages: &mut Vec<Message>) {
+    pub fn announce(&self, messages: &mut Vec<Message>, style: Style) {
         if self.is_empty() {
             return;
         }
@@ -56,12 +82,31 @@ impl Tools {
         if !text.is_empty() {
             *text += "\n\n";
         }
-        let lines: Vec<String> = self.0.iter().map(python_json).collect();
-        *text += &format!("<tools>\n{}\n</tools>", lines.join("\n"));
+        let wrap = |f: &Value| python_json(&json!({ "type": "function", "function": f }));
+        let lines: Vec<String> = match style {
+            Style::Tags => self.0.iter().map(python_json).collect(),
+            Style::Json => self.0.iter().map(wrap).collect(),
+        };
+        let list = format!("<tools>\n{}\n</tools>", lines.join("\n"));
+        *text += &match style {
+            Style::Tags => list,
+            Style::Json => format!(
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+                 You are provided with function signatures within <tools></tools> XML tags:\n{list}\n\n\
+                 For each function call, return a json object with function name and arguments within \
+                 <tool_call></tool_call> XML tags:\n<tool_call>\n\
+                 {{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>"
+            ),
+        };
     }
 
     /// Read what stands between [`START`] and [`END`].
     pub fn read_call(&self, text: &str) -> Option<Call> {
+        if text.trim_start().starts_with('{') {
+            let v: Value = serde_json::from_str(text.trim()).ok()?;
+            let arguments = v["arguments"].as_object().cloned().unwrap_or_default();
+            return Some(Call { name: v["name"].as_str()?.to_owned(), arguments });
+        }
         let (name, mut rest) = text.trim().strip_prefix("<function=")?.split_once('>')?;
         let name = name.trim();
         let tool = self.0.iter().find(|t| t["name"] == name);
@@ -89,24 +134,30 @@ fn typed(text: &str, kind: &Value) -> Value {
 }
 
 /// Calls of an earlier turn, as the model wrote them.
-pub fn render_calls(calls: &Value) -> Result<String> {
+pub fn render_calls(calls: &Value, style: Style) -> Result<String> {
     let mut parts = vec![];
     for c in calls.as_array().into_iter().flatten() {
         let f = if c["function"].is_object() { &c["function"] } else { c };
-        let mut s = format!("{START}\n<function={}>\n", f["name"].as_str().context("a tool call has no name")?);
+        let name = f["name"].as_str().context("a tool call has no name")?;
         // OpenAI sends the arguments as JSON inside a string.
         let arguments = match &f["arguments"] {
             Value::String(t) if t.trim().is_empty() => Value::Null,
             Value::String(t) => serde_json::from_str(t).context("the arguments of a tool call are not JSON")?,
             v => v.clone(),
         };
+        if style == Style::Json {
+            let arguments = if arguments.is_object() { python_json(&arguments) } else { "{}".into() };
+            parts.push(format!("{START}\n{{\"name\": {}, \"arguments\": {arguments}}}\n{END}", json!(name)));
+            continue;
+        }
+        let mut s = format!("{START}\n<function={name}>\n");
         for (k, v) in arguments.as_object().into_iter().flatten() {
             let v = v.as_str().map_or_else(|| python_json(v), str::to_owned);
             s += &format!("<parameter={k}>\n{v}\n</parameter>\n");
         }
         parts.push(s + "</function>\n" + END);
     }
-    Ok(parts.join("\n\n"))
+    Ok(parts.join(if style == Style::Json { "\n" } else { "\n\n" }))
 }
 
 /// JSON with the spaces that Python puts in, which is what the model was trained on.
@@ -132,9 +183,12 @@ mod tests {
         } } } }]))
         .unwrap();
         let args = json!({ "s": "12\nlines <b>", "n": 3, "o": null, "l": [1, "a"], "other": true });
-        let text = render_calls(&json!([{ "function": { "name": "f", "arguments": args } }])).unwrap();
-        let inner = text.strip_prefix(START).unwrap().strip_suffix(END).unwrap();
-        assert_eq!(tools.read_call(inner), Some(Call { name: "f".into(), arguments: args.as_object().unwrap().clone() }));
+        for style in [Style::Tags, Style::Json] {
+            let text = render_calls(&json!([{ "function": { "name": "f", "arguments": args } }]), style).unwrap();
+            let inner = text.strip_prefix(START).unwrap().strip_suffix(END).unwrap();
+            assert_eq!(tools.read_call(inner), Some(Call { name: "f".into(), arguments: args.as_object().unwrap().clone() }));
+        }
+        assert_eq!(tools.read_call("\n{\"name\": \"f\", \"argum"), None);
         assert_eq!(tools.read_call("\n<function=f>\n</function>\n").unwrap().arguments.len(), 0);
         assert_eq!(tools.read_call("\n<function=f>\n<parameter=s>\ncut"), None);
         assert_eq!(tools.read_call("nonsense"), None);

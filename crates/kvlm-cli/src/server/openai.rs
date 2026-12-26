@@ -1,8 +1,8 @@
 //! The chat part of the OpenAI API (`/v1/...`), as Ollama offers it.
 
-use super::{Ask, MODEL, Prompt, Server, http::Reply, is_model, ollama::not_found, parse_messages, sampling, stop_strings, tools::{Call, Tools}};
-use anyhow::{Result, ensure};
-use kvlm_core::GenStats;
+use super::{Ask, Prompt, Server, http::Reply, ollama::not_found, parse_messages, sampling, stop_strings, style, thinking, tools::{Call, Tools}};
+use anyhow::{Context, Result, ensure};
+use kvlm_core::{GenStats, Model, SamplingParams};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,16 +17,21 @@ pub fn error(r: &mut Reply, status: u16, message: &str) -> Result<()> {
     r.json(status, &json!({ "error": { "message": message, "type": kind, "param": null, "code": null } }))
 }
 
-fn model() -> Value {
-    json!({ "id": MODEL, "object": "model", "created": 0, "owned_by": "library" })
+fn model(m: &Model) -> Value {
+    let created = m.modified.duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    json!({ "id": m.name, "object": "model", "created": created, "owned_by": "library" })
 }
 
-pub fn models(r: &mut Reply) -> Result<()> {
-    r.json(200, &json!({ "object": "list", "data": [model()] }))
+pub fn models(s: &Server, r: &mut Reply) -> Result<()> {
+    let all: Vec<Value> = s.models().iter().map(|(m, _)| model(m)).collect();
+    r.json(200, &json!({ "object": "list", "data": all }))
 }
 
-pub fn one_model(r: &mut Reply, name: &str) -> Result<()> {
-    if is_model(name) { r.json(200, &model()) } else { error(r, 404, &not_found(name)) }
+pub fn one_model(s: &Server, r: &mut Reply, name: &str) -> Result<()> {
+    match s.find(name) {
+        Some((m, _)) => r.json(200, &model(&m)),
+        None => error(r, 404, &not_found(name)),
+    }
 }
 
 pub fn chat(s: &Server, r: &mut Reply, b: &Value) -> Result<()> {
@@ -34,7 +39,7 @@ pub fn chat(s: &Server, r: &mut Reply, b: &Value) -> Result<()> {
     if name.is_empty() {
         return error(r, 400, "model is required");
     }
-    if !is_model(name) {
+    if s.find(name).is_none() {
         return error(r, 404, &not_found(name));
     }
     let ask = match parse(b, s) {
@@ -114,17 +119,23 @@ fn usage(s: &GenStats) -> Value {
 fn parse(b: &Value, s: &Server) -> Result<Ask> {
     // Saying no is better than ignoring something the program counts on.
     let tools = if b["tool_choice"] == "none" { Tools::default() } else { Tools::parse(&b["tools"])? };
-    let mut messages = parse_messages(&b["messages"])?;
-    tools.announce(&mut messages);
+    let name = b["model"].as_str().unwrap_or("");
+    let (model, facts) = s.find(name).with_context(|| not_found(name))?;
+    let style = style(name, &facts, &tools)?;
+    let mut messages = parse_messages(&b["messages"], style)?;
+    tools.announce(&mut messages, style);
     ensure!(b["n"].as_u64().unwrap_or(1) == 1, "KVLM writes one reply per request");
     let format = b["response_format"]["type"].as_str().unwrap_or("text");
     ensure!(format == "text", "KVLM cannot enforce the response format {format}");
     let effort = b["reasoning_effort"].as_str().or(b["reasoning"]["effort"].as_str());
     let max = b["max_completion_tokens"].as_u64().or(b["max_tokens"].as_u64()).map(|n| n.max(1) as usize);
+    let thinking = thinking(&facts, effort.map(|e| e != "none"));
+    let own = SamplingParams::recommended(&facts.arch, thinking);
     Ok(Ask {
+        model,
         prompt: Prompt::Chat(messages),
-        params: s.params(sampling(b, "")?, max),
-        thinking: effort != Some("none"),
+        params: s.params(sampling(b, "", own)?, max),
+        thinking,
         stop: stop_strings(&b["stop"]),
         tools,
     })

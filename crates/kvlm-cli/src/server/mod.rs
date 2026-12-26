@@ -3,7 +3,7 @@
 //! The server speaks Ollama's API on Ollama's port, and the chat part of the OpenAI API that
 //! Ollama also offers, so programs made for Ollama work unchanged. Only this computer can
 //! connect, and websites are turned away. Replies are written one at a time; further requests
-//! wait.
+//! wait. One model is loaded at a time, and another one takes its place when a program asks for it.
 
 mod http;
 mod ollama;
@@ -13,40 +13,48 @@ mod tools;
 use anyhow::{Context, Result, bail, ensure};
 use http::{Reply, Request};
 use kvlm_core::{
-    Engine, Event, GenParams, GenStats, SamplingParams, Speculation, StopReason,
-    chat::{Message, Role, build_prompt},
+    Engine, EngineOptions, Event, GenParams, GenStats, Model, SamplingParams, Speculation, StopReason,
+    chat::{Message, Role, Thinks, build_prompt},
     gpu::Gpu,
+    library::{self, Facts},
     tokenizer::{StreamDecoder, Tokenizer},
 };
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tools::{Call, Tools};
+use tools::{Call, Style, Tools};
 
-const MODEL: &str = "lfm3:1.7b";
 /// Where programs expect Ollama.
 const OLLAMA_PORT: u16 = 11434;
 /// Used when a real Ollama already has its port.
 const SPARE_PORT: u16 = 11435;
 
-/// Names under which programs may ask for the model.
-fn is_model(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    matches!(name.strip_suffix(":latest").unwrap_or(&name), "lfm3" | "lfm3:1.7b" | "lfm3-1.7b")
+/// What `serve` was started with.
+pub struct Settings {
+    pub model: Model,
+    /// The drafter, GPU and cache format. The model file is filled in for every load.
+    pub engine: EngineOptions,
+    pub draft: Speculation,
+    pub copy: bool,
 }
 
 struct Server {
-    engine: Mutex<Engine>,
-    /// Readable while the engine is busy.
-    gpu: Arc<Gpu>,
-    context: usize,
-    hidden: usize,
-    draft: Speculation,
-    copy: bool,
-    tokenizer: Arc<Tokenizer>,
+    engine: Mutex<Option<(PathBuf, Engine)>>,
+    /// The loaded model and its GPU, readable while the engine is busy.
+    loaded: Mutex<Option<(Model, Arc<Gpu>)>>,
+    /// What is known about each file. `None` for those that KVLM cannot run.
+    facts: Mutex<HashMap<PathBuf, Option<Arc<Facts>>>>,
+    settings: Settings,
+}
+
+/// A mutex stays usable after a panic in another request.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Opens the port. Without a choice it is Ollama's, or the next one if Ollama is running.
@@ -67,18 +75,17 @@ pub fn listen(port: Option<u16>) -> Result<TcpListener> {
     })
 }
 
-pub fn serve(listener: TcpListener, engine: Engine, draft: Speculation, copy: bool) -> Result<()> {
+pub fn serve(listener: TcpListener, settings: Settings) -> Result<()> {
     let at = listener.local_addr()?;
-    eprintln!("KVLM answers like Ollama at http://{at} with the model {MODEL}. Press Ctrl+C to stop.");
+    let first = settings.model.clone();
     let server = Arc::new(Server {
-        gpu: engine.gpu().clone(),
-        tokenizer: engine.tokenizer.clone(),
-        context: engine.context_limit(),
-        hidden: engine.config().hidden,
-        engine: Mutex::new(engine),
-        draft,
-        copy,
+        engine: Mutex::new(None),
+        loaded: Mutex::new(None),
+        facts: Mutex::default(),
+        settings,
     });
+    drop(server.engine(&first)?);
+    eprintln!("KVLM answers like Ollama at http://{at}. {} is loaded. Press Ctrl+C to stop.", first.name);
     for stream in listener.incoming().flatten() {
         let server = server.clone();
         std::thread::spawn(move || {
@@ -121,6 +128,7 @@ enum Prompt {
 
 /// A checked request for text.
 struct Ask {
+    model: Model,
     prompt: Prompt,
     params: GenParams,
     thinking: bool,
@@ -153,8 +161,8 @@ impl Server {
             ("GET" | "HEAD", "/api/version") => return r.json(200, &serde_json::json!({ "version": ollama::VERSION })),
             ("GET" | "HEAD", "/api/tags") => return r.json(200, &ollama::tags(self)),
             ("GET", "/api/ps") => return r.json(200, &ollama::ps(self)),
-            ("GET", "/v1/models") => return openai::models(r),
-            ("GET", p) if p.starts_with("/v1/models/") => return openai::one_model(r, &p["/v1/models/".len()..]),
+            ("GET", "/v1/models") => return openai::models(self, r),
+            ("GET", p) if p.starts_with("/v1/models/") => return openai::one_model(self, r, &p["/v1/models/".len()..]),
             ("POST", _) => {}
             _ => return fail(r, 404, "KVLM does not have this address"),
         }
@@ -170,17 +178,56 @@ impl Server {
             "/api/chat" => ollama::write(self, r, &b, ollama::Kind::Chat),
             "/api/generate" => ollama::write(self, r, &b, ollama::Kind::Generate),
             "/api/show" => ollama::show(self, r, &b),
-            "/api/pull" => ollama::pull(r, &b),
+            "/api/pull" => ollama::pull(self, r, &b),
             _ => openai::chat(self, r, &b),
         }
+    }
+
+    /// What the file says, or `None` if KVLM cannot run it.
+    fn facts(&self, m: &Model) -> Option<Arc<Facts>> {
+        let mut known = lock(&self.facts);
+        known.entry(m.path.clone()).or_insert_with(|| m.facts().ok().map(Arc::new)).clone()
+    }
+
+    /// The models that KVLM can run.
+    fn models(&self) -> Vec<(Model, Arc<Facts>)> {
+        library::list().into_iter().filter_map(|m| self.facts(&m).map(|f| (m, f))).collect()
+    }
+
+    /// A model by the name that a program used.
+    fn find(&self, name: &str) -> Option<(Model, Arc<Facts>)> {
+        let own = &self.settings.model;
+        let m = if own.is(name) { own.clone() } else { library::list().into_iter().find(|m| m.is(name))? };
+        let facts = self.facts(&m)?;
+        Some((m, facts))
+    }
+
+    /// The engine with this model in it, once it is free.
+    fn engine(&self, m: &Model) -> Result<MutexGuard<'_, Option<(PathBuf, Engine)>>> {
+        let mut e = lock(&self.engine);
+        if e.as_ref().is_none_or(|(path, _)| *path != m.path) {
+            // Free the old model first: both may not fit in GPU memory together.
+            self.unload(&mut e);
+            let draft = m.draft.clone().filter(|_| self.settings.draft != Speculation::Off);
+            let options = EngineOptions { model: m.path.clone(), draft, ..self.settings.engine.clone() };
+            let new = Engine::load(&options, |_| {})?;
+            *lock(&self.loaded) = Some((m.clone(), new.gpu().clone()));
+            *e = Some((m.path.clone(), new));
+        }
+        Ok(e)
+    }
+
+    fn unload(&self, engine: &mut Option<(PathBuf, Engine)>) {
+        *engine = None;
+        *lock(&self.loaded) = None;
     }
 
     fn params(&self, sampling: SamplingParams, max: Option<usize>) -> GenParams {
         GenParams {
             max_tokens: max.unwrap_or(4096),
             sampling,
-            speculation: self.draft,
-            copy_drafts: self.copy,
+            speculation: self.settings.draft,
+            copy_drafts: self.settings.copy,
             ..Default::default()
         }
     }
@@ -188,7 +235,8 @@ impl Server {
     /// Write a reply. `send` gets the new parts; an error from it means that nobody is listening
     /// any more, and ends the reply.
     fn write(&self, ask: &Ask, mut send: impl FnMut(&Piece) -> Result<()>) -> Result<Written> {
-        let mut e = self.engine.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.engine(&ask.model)?;
+        let (_, e) = guard.as_mut().context("the model is not loaded")?;
         let tok = e.tokenizer.clone();
         let prompt = ask.prompt.tokens(&tok, ask.thinking)?;
         let mut decoder = StreamDecoder::default();
@@ -219,7 +267,7 @@ impl Server {
             all.add(new);
             lost.is_none() && !split.stopped
         })?;
-        drop(e);
+        drop(guard);
         if let Some(e) = lost {
             return Err(e);
         }
@@ -255,7 +303,7 @@ impl Piece {
     }
 }
 
-fn parse_messages(v: &Value) -> Result<Vec<Message>> {
+fn parse_messages(v: &Value, style: Style) -> Result<Vec<Message>> {
     let list = v.as_array().filter(|m| !m.is_empty()).context("`messages` is missing or empty")?;
     list.iter()
         .map(|m| {
@@ -277,10 +325,7 @@ fn parse_messages(v: &Value) -> Result<Vec<Message>> {
                 Value::Null if role == Role::Assistant => String::new(),
                 _ => bail!("a message has no text"),
             };
-            if role == Role::Tool {
-                content = format!("<tool_response>\n{content}\n</tool_response>");
-            }
-            content += &tools::render_calls(&m["tool_calls"])?;
+            content += &tools::render_calls(&m["tool_calls"], style)?;
             let mut message = Message::new(role, content);
             // Ollama's name for it, and the one Ollama uses in the OpenAI API.
             let thinking = m["thinking"].as_str().or(m["reasoning"].as_str());
@@ -290,9 +335,25 @@ fn parse_messages(v: &Value) -> Result<Vec<Message>> {
         .collect()
 }
 
-/// Sampling settings, which have the same names in both APIs. `penalty` names the field for the
+/// Whether the model will reason, given what the program asked for.
+fn thinking(f: &Facts, wanted: Option<bool>) -> bool {
+    match f.thinks {
+        Thinks::Never => false,
+        Thinks::OnRequest => wanted.unwrap_or(true),
+        Thinks::Always => true,
+    }
+}
+
+/// The way this model calls tools, and an error if a program needs one and there is none.
+fn style(name: &str, f: &Facts, tools: &Tools) -> Result<Style> {
+    let known = Style::of(f.format);
+    ensure!(known.is_some() || tools.is_empty(), "\"{name}\" does not support tools");
+    Ok(known.unwrap_or(Style::Json))
+}
+
+/// Sampling settings, which have the same names in both APIs. `p` has the model's defaults. `penalty` names the field for the
 /// repetition penalty, which only Ollama has.
-fn sampling(o: &Value, penalty: &str) -> Result<SamplingParams> {
+fn sampling(o: &Value, penalty: &str, mut p: SamplingParams) -> Result<SamplingParams> {
     let number = |name: &str, low: f64, high: f64| -> Result<Option<f32>> {
         let v = &o[name];
         if v.is_null() {
@@ -301,7 +362,6 @@ fn sampling(o: &Value, penalty: &str) -> Result<SamplingParams> {
         let x = v.as_f64().filter(|x| (low..=high).contains(x));
         Ok(Some(x.with_context(|| format!("`{name}` has to be a number from {low} to {high}"))? as f32))
     };
-    let mut p = SamplingParams::default();
     if let Some(t) = number("temperature", 0.0, 2.0)? {
         p.temperature = t;
         if t == 0.0 {
@@ -469,9 +529,4 @@ mod tests {
         assert_eq!((p.answer.as_str(), p.calls.len()), ("a <b> \nc<tool_call>\n<func", 0));
     }
 
-    #[test]
-    fn the_model_has_a_few_names() {
-        assert!(["lfm3", "lfm3:latest", "lfm3:1.7b", "LFM3-1.7B", "lfm3-1.7b:latest"].iter().all(|n| is_model(n)));
-        assert!(["", "lfm3:8b", "llama3.2", "latest"].iter().all(|n| !is_model(n)));
-    }
 }

@@ -33,8 +33,8 @@ impl Message {
 pub enum ChatFormat {
     /// `<|im_start|>role ... <|im_end|>`, with the reasoning of every reply in `<think>` tags.
     Lfm,
-    /// The same turns as Qwen writes them. `thinks` tells whether the model can reason.
-    ChatMl { thinks: bool },
+    /// The same turns as Qwen writes them.
+    ChatMl { thinks: Thinks },
     /// `<|start_header_id|>role<|end_header_id|> ... <|eot_id|>`
     Llama3,
     /// `<start_of_turn>role ... <end_of_turn>`
@@ -43,13 +43,32 @@ pub enum ChatFormat {
     Mistral { system: bool },
 }
 
+/// Whether a model reasons in `<think>` tags before it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thinks {
+    Never,
+    /// Only if asked to.
+    OnRequest,
+    Always,
+}
+
 impl ChatFormat {
-    /// Recognise the format by the special tokens in the vocabulary.
-    pub(crate) fn detect(arch: &str, has: impl Fn(&str) -> bool) -> Option<Self> {
+    /// Recognise the format by the special tokens in the vocabulary. The model's own Jinja
+    /// template is not run, only searched for how it starts a reply.
+    pub(crate) fn detect(arch: &str, template: &str, has: impl Fn(&str) -> bool) -> Option<Self> {
+        let thinks = if !has("<think>") {
+            Thinks::Never
+        } else if template.contains("enable_thinking") {
+            Thinks::OnRequest
+        } else if template.contains("assistant\\n<think>") || template.contains("assistant\n<think>") {
+            Thinks::Always
+        } else {
+            Thinks::Never
+        };
         Some(if arch == "lfm3" {
             Self::Lfm
         } else if has("<|im_start|>") {
-            Self::ChatMl { thinks: has("<think>") }
+            Self::ChatMl { thinks }
         } else if has("<|start_header_id|>") {
             Self::Llama3
         } else if has("<start_of_turn>") {
@@ -61,9 +80,12 @@ impl ChatFormat {
         })
     }
 
-    /// Whether the model can reason before it answers.
-    pub fn thinks(self) -> bool {
-        matches!(self, Self::Lfm | Self::ChatMl { thinks: true })
+    pub fn thinks(self) -> Thinks {
+        match self {
+            Self::Lfm => Thinks::OnRequest,
+            Self::ChatMl { thinks } => thinks,
+            _ => Thinks::Never,
+        }
     }
 }
 
@@ -88,7 +110,7 @@ impl Prompt<'_> {
 }
 
 /// Token ids of a conversation, ending where the assistant starts to write. `thinking` leaves a
-/// `<think>` block open, for models that can reason.
+/// `<think>` block open. Ask [`Tokenizer::reasons`] what the model can do.
 pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Result<Vec<u32>> {
     let format = tok.format.context("KVLM does not know how this model marks the turns of a conversation")?;
     let mut p = Prompt { tok, ids: tok.bos.into_iter().collect() };
@@ -113,7 +135,11 @@ pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Re
                         p.text(if recent(i) { &m.thinking } else { "" }).marks("</think>")
                     }
                 };
-                p.text(&m.content).marks("<|im_end|>").text("\n");
+                match m.role {
+                    Role::Tool => p.text(&format!("<tool_response>\n{}\n</tool_response>", m.content)),
+                    _ => p.text(&m.content),
+                };
+                p.marks("<|im_end|>").text("\n");
             }
             ChatFormat::ChatMl { .. } => {
                 match m.role {
@@ -175,9 +201,9 @@ pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Re
         ChatFormat::ChatMl { thinks } => {
             p.marks("<|im_start|>assistant\n");
             p.marks(match (thinks, thinking) {
-                (false, _) => "",
-                (true, true) => "<think>\n",
-                (true, false) => "<think>\n\n</think>\n\n",
+                (Thinks::Never, _) => "",
+                (_, true) | (Thinks::Always, _) => "<think>\n",
+                (Thinks::OnRequest, false) => "<think>\n\n</think>\n\n",
             });
         }
         ChatFormat::Llama3 => _ = p.marks("<|start_header_id|>assistant<|end_header_id|>\n\n"),

@@ -2,9 +2,14 @@
 //! <https://github.com/ollama/ollama> (MIT). Field names and error texts follow Ollama, because
 //! programs look for them.
 
-use super::{Ask, MODEL, Prompt, Server, http::Reply, is_model, parse_messages, sampling, stop_strings, tools::{Call, Tools}};
+use super::{Ask, Prompt, Server, http::Reply, lock, parse_messages, sampling, stop_strings, style, thinking, tools::{Call, Style, Tools}};
 use anyhow::{Context, Result, bail, ensure};
-use kvlm_core::{GenStats, chat::{Message, Role}, fetch};
+use kvlm_core::{
+    GenStats, Model, SamplingParams,
+    chat::{Message, Role, Thinks},
+    fetch,
+    library::Facts,
+};
 use serde_json::{Map, Value, json};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,9 +38,7 @@ pub fn write(s: &Server, r: &mut Reply, b: &Value, kind: Kind) -> Result<()> {
     if name.is_empty() {
         return error(r, 400, "model is required");
     }
-    if !is_model(name) {
-        return error(r, 404, &not_found(name));
-    }
+    let Some((model, facts)) = s.find(name) else { return error(r, 404, &not_found(name)) };
     let empty = match kind {
         Kind::Chat => b["messages"].as_array().is_none_or(Vec::is_empty),
         Kind::Generate => b["prompt"].as_str().unwrap_or("").is_empty(),
@@ -59,21 +62,28 @@ pub fn write(s: &Server, r: &mut Reply, b: &Value, kind: Kind) -> Result<()> {
         v
     };
     if empty {
-        // Ollama loads the model on such a request, or unloads it. KVLM's is always loaded.
-        if is_zero(&b["keep_alive"]) {
-            return error(r, 400, "KVLM keeps its model loaded; stop the server to free the memory");
+        // Such a request loads the model, or unloads it.
+        let free = is_zero(&b["keep_alive"]);
+        if free {
+            let mut e = lock(&s.engine);
+            if e.as_ref().is_some_and(|(path, _)| *path == model.path) {
+                s.unload(&mut e);
+            }
+        } else if let Err(e) = s.engine(&model) {
+            return error(r, 500, &e.to_string());
         }
         let mut v = line("", "");
         v["done"] = json!(true);
-        v["done_reason"] = json!("load");
+        v["done_reason"] = json!(if free { "unload" } else { "load" });
         return r.json(200, &v);
     }
-    let ask = match parse(b, name, kind, s) {
+    let ask = match parse(b, name, kind, s, model, &facts) {
         Ok(a) => a,
         Err(e) => return error(r, 400, &e.to_string()),
     };
     if b["_debug_render_only"] == true {
-        let tok = &s.tokenizer;
+        let guard = s.engine(&ask.model)?;
+        let tok = &guard.as_ref().context("the model is not loaded")?.1.tokenizer;
         let text = tok.decode_all(&ask.prompt.tokens(tok, ask.thinking)?);
         let mut v = line("", "");
         v["_debug_info"] = json!({ "rendered_template": text });
@@ -136,22 +146,25 @@ fn metrics(s: &GenStats, total: u64) -> Map<String, Value> {
     m
 }
 
-fn parse(b: &Value, name: &str, kind: Kind, s: &Server) -> Result<Ask> {
+fn parse(b: &Value, name: &str, kind: Kind, s: &Server, model: Model, facts: &Facts) -> Result<Ask> {
     // Saying no is better than ignoring something the program counts on.
     let tools = if kind == Kind::Chat { Tools::parse(&b["tools"])? } else { Tools::default() };
     ensure!(is_blank(&b["format"]), "KVLM cannot enforce an output format");
     ensure!(is_blank(&b["images"]), "KVLM reads text only");
-    let thinking = match &b["think"] {
-        Value::Null => true,
-        Value::Bool(t) => *t,
-        Value::String(t) if ["low", "medium", "high", "max"].contains(&t.as_str()) => true,
+    let wanted = match &b["think"] {
+        Value::Null => None,
+        Value::Bool(t) => Some(*t),
+        Value::String(t) if ["low", "medium", "high", "max"].contains(&t.as_str()) => Some(true),
         v => bail!("invalid think value: {v} (must be \"high\", \"medium\", \"low\", \"max\", true, or false)"),
     };
+    ensure!(wanted != Some(true) || facts.thinks != Thinks::Never, "\"{name}\" does not support thinking");
     let raw = b["raw"].as_bool().unwrap_or(false);
+    let thinking = thinking(facts, wanted) && !raw;
     let prompt = match kind {
         Kind::Chat => {
-            let mut messages = parse_messages(&b["messages"])?;
-            tools.announce(&mut messages);
+            let style = style(name, facts, &tools)?;
+            let mut messages = parse_messages(&b["messages"], style)?;
+            tools.announce(&mut messages, style);
             Prompt::Chat(messages)
         }
         Kind::Generate => {
@@ -176,8 +189,8 @@ fn parse(b: &Value, name: &str, kind: Kind, s: &Server) -> Result<Ask> {
     }
     // Ollama writes -1 for "until the model is done".
     let max = o["num_predict"].as_i64().filter(|&n| n > 0).map(|n| n as usize);
-    let params = s.params(sampling(o, "repeat_penalty")?, max);
-    Ok(Ask { prompt, params, thinking: thinking && !raw, stop: stop_strings(&o["stop"]), tools })
+    let params = s.params(sampling(o, "repeat_penalty", SamplingParams::recommended(&facts.arch, thinking))?, max);
+    Ok(Ask { model, prompt, params, thinking, stop: stop_strings(&o["stop"]), tools })
 }
 
 /// Not set, or set to nothing.
@@ -195,33 +208,48 @@ fn is_zero(v: &Value) -> bool {
     v.as_f64() == Some(0.0) || v.as_str().is_some_and(|s| s.trim_end_matches(char::is_alphabetic) == "0")
 }
 
-fn details(s: &Server) -> Value {
+fn details(f: &Facts) -> Value {
     json!({
-        "parent_model": "", "format": "gguf", "family": "lfm3", "families": ["lfm3"],
-        "parameter_size": "1.7B", "quantization_level": "Q4_0",
-        "context_length": s.context, "embedding_length": s.hidden,
+        "parent_model": "", "format": "gguf", "family": f.arch, "families": [f.arch],
+        "parameter_size": f.size(), "quantization_level": f.quant,
+        "context_length": f.context, "embedding_length": f.hidden,
     })
 }
 
-fn modified() -> String {
-    let file = fetch::models_dir().join(fetch::TARGET.name);
-    timestamp(std::fs::metadata(file).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH))
+fn capabilities(f: &Facts) -> Vec<&'static str> {
+    let mut all = vec!["completion"];
+    all.extend(Style::of(f.format).map(|_| "tools"));
+    all.extend((f.thinks != Thinks::Never).then_some("thinking"));
+    all
+}
+
+/// Ollama's own checksum is that of its manifest. KVLM gives the one of the model file.
+fn digest(m: &Model) -> &str {
+    m.sha256.as_deref().unwrap_or("")
 }
 
 pub fn tags(s: &Server) -> Value {
-    json!({ "models": [{
-        "name": MODEL, "model": MODEL, "modified_at": modified(), "size": fetch::TARGET.bytes,
-        "digest": fetch::TARGET.sha256, "details": details(s), "capabilities": ["completion", "tools", "thinking"],
-    }] })
+    let one = |(m, f): &(Model, std::sync::Arc<Facts>)| {
+        json!({
+            "name": m.name, "model": m.name, "modified_at": timestamp(m.modified), "size": m.bytes,
+            "digest": digest(m), "details": details(f), "capabilities": capabilities(f),
+        })
+    };
+    json!({ "models": s.models().iter().map(one).collect::<Vec<_>>() })
 }
 
-/// The loaded models. KVLM's never expires, which Ollama shows as a date far away.
+/// The loaded model, if any. It never expires, which Ollama shows as a date far away.
 pub fn ps(s: &Server) -> Value {
-    let memory = s.gpu.memory().total();
-    json!({ "models": [{
-        "name": MODEL, "model": MODEL, "size": memory, "digest": fetch::TARGET.sha256, "details": details(s),
-        "expires_at": "2318-01-01T00:00:00Z", "size_vram": memory, "context_length": s.context,
-    }] })
+    let loaded = lock(&s.loaded).clone();
+    let one = |(m, gpu): (Model, std::sync::Arc<kvlm_core::gpu::Gpu>)| {
+        let f = s.facts(&m)?;
+        let memory = gpu.memory().total();
+        Some(json!({
+            "name": m.name, "model": m.name, "size": memory, "digest": digest(&m), "details": details(&f),
+            "expires_at": "2318-01-01T00:00:00Z", "size_vram": memory, "context_length": f.context,
+        }))
+    };
+    json!({ "models": loaded.and_then(one).into_iter().collect::<Vec<_>>() })
 }
 
 /// Older programs, and `ollama` itself, put the name in `name` and may leave `model` empty.
@@ -231,32 +259,37 @@ fn model_name(b: &Value) -> &str {
 
 pub fn show(s: &Server, r: &mut Reply, b: &Value) -> Result<()> {
     let name = model_name(b);
-    if !is_model(name) {
-        return error(r, 404, &not_found(name));
-    }
+    let Some((m, f)) = s.find(name) else { return error(r, 404, &not_found(name)) };
+    let license = if f.arch == "lfm3" { format!("LFM Open License v1.0, {}", fetch::LICENSE_URL) } else { f.license.clone() };
+    let p = SamplingParams::recommended(&f.arch, f.thinks != Thinks::Never);
+    let arch = &f.arch;
     r.json(200, &json!({
-        "license": format!("LFM Open License v1.0, {}", fetch::LICENSE_URL),
-        "modelfile": "# This model is built into KVLM and has no Modelfile.",
-        "parameters": "temperature    0.1\ntop_k          50\nrepeat_penalty 1.1",
+        "license": license,
+        "modelfile": "# KVLM reads the model file itself and has no Modelfile.",
+        "parameters": format!(
+            "temperature    {}\ntop_k          {}\ntop_p          {}\nrepeat_penalty {}",
+            p.temperature, p.top_k, p.top_p, p.repeat_penalty
+        ),
         "template": "{{ .Prompt }}",
-        "details": details(s),
+        "details": details(&f),
         "model_info": {
-            "general.architecture": "lfm3",
-            "lfm3.context_length": s.context,
-            "lfm3.embedding_length": s.hidden,
+            "general.architecture": arch,
+            "general.parameter_count": f.parameters,
+            format!("{arch}.context_length"): f.context,
+            format!("{arch}.embedding_length"): f.hidden,
         },
-        "capabilities": ["completion", "tools", "thinking"],
-        "modified_at": modified(),
+        "capabilities": capabilities(&f),
+        "modified_at": timestamp(m.modified),
     }))
 }
 
-/// The one model is there already. Others cannot be fetched.
-pub fn pull(r: &mut Reply, b: &Value) -> Result<()> {
+/// Models that are there already are fine. Others cannot be fetched.
+pub fn pull(s: &Server, r: &mut Reply, b: &Value) -> Result<()> {
     let name = model_name(b);
-    if is_model(name) {
+    if s.find(name).is_some() {
         return r.piece(LINES, &format!("{}\n", json!({ "status": "success" })));
     }
-    error(r, 400, &format!("KVLM runs only {MODEL} and cannot fetch '{name}'"))
+    error(r, 400, &format!("KVLM cannot fetch '{name}'; it runs GGUF files from its own folder and models that Ollama has stored"))
 }
 
 pub fn body(bytes: &[u8]) -> Result<Value> {

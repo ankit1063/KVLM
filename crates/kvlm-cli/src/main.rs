@@ -4,7 +4,7 @@ mod server;
 
 use anyhow::{Context, Result, bail};
 use kvlm_core::{
-    Engine, EngineOptions, Event, GenParams, KvPrecision, SamplingParams, Speculation,
+    Engine, EngineOptions, Event, GenParams, KvPrecision, Model, SamplingParams, Speculation,
     chat::{Message, Role, build_prompt},
     fetch, gpu, library, looped,
     tokenizer::StreamDecoder,
@@ -119,8 +119,9 @@ fn main() -> Result<()> {
         "bench" if o.rest.len() == 1 => bench(&o),
         "serve" if o.rest.is_empty() => {
             let port = server::listen(o.port)?;
-            server::serve(port, load(&o)?, o.draft, o.copy)
-        },
+            let engine = EngineOptions { device: o.device, kv: o.kv, ..Default::default() };
+            server::serve(port, server::Settings { model: find(&o)?, engine, draft: o.draft, copy: o.copy })
+        }
         "solve" if o.rest.len() == 1 => solve(&o),
         _ => {
             println!("{HELP}");
@@ -143,11 +144,15 @@ fn download() -> Result<()> {
     Ok(())
 }
 
-fn load(o: &Options) -> Result<Engine> {
+fn find(o: &Options) -> Result<Model> {
     if o.model == library::DEFAULT && library::default_model().is_none() {
         bail!("the model is not in {}; run `kvlm-cli download` first", fetch::models_dir().display());
     }
-    let m = library::find(&o.model)?;
+    library::find(&o.model)
+}
+
+fn load(o: &Options) -> Result<Engine> {
+    let m = find(o)?;
     let draft = m.draft.filter(|_| o.draft != Speculation::Off);
     Engine::load(&EngineOptions { model: m.path, draft, device: o.device, kv: o.kv }, |_| {})
 }
@@ -155,7 +160,7 @@ fn load(o: &Options) -> Result<Engine> {
 fn run(o: &Options) -> Result<()> {
     let mut e = load(o)?;
     let prompt = build_prompt(&e.tokenizer, &[Message::new(Role::User, o.rest.join(" "))], o.thinking)?;
-    let sampling = if o.greedy { SamplingParams::greedy() } else { SamplingParams::recommended(&e.config().arch, o.thinking && e.thinks()) };
+    let sampling = if o.greedy { SamplingParams::greedy() } else { SamplingParams::recommended(&e.config().arch, e.tokenizer.reasons(o.thinking)) };
     let params = GenParams { sampling, speculation: o.draft, max_tokens: o.max.unwrap_or(4096), copy_drafts: o.copy, ..Default::default() };
     let tok = e.tokenizer.clone();
     let mut decoder = StreamDecoder::default();

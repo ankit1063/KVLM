@@ -3,7 +3,14 @@
 //! Ollama keeps plain GGUF files under names made of their checksums, and a small manifest for
 //! every model that says which is which. KVLM only reads them; Ollama does not have to run.
 
-use crate::fetch;
+use crate::{
+    chat::{ChatFormat, Thinks},
+    config::ModelConfig,
+    fetch,
+    gguf::{Gguf, Value as Meta},
+    gpu::CONTEXT_LIMIT,
+    tokenizer::Tokenizer,
+};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
@@ -27,11 +34,65 @@ pub struct Model {
 
 pub const DEFAULT: &str = "lfm3:1.7b";
 
+/// What a model file says about itself.
+#[derive(Clone, Debug)]
+pub struct Facts {
+    pub arch: String,
+    pub parameters: u64,
+    /// Such as `Q4_K_M`.
+    pub quant: String,
+    pub context: usize,
+    pub hidden: usize,
+    pub format: Option<ChatFormat>,
+    pub thinks: Thinks,
+    pub license: String,
+}
+
+impl Facts {
+    /// `1.7B`, or `270M` for small models.
+    pub fn size(&self) -> String {
+        let n = self.parameters as f64;
+        if n >= 0.95e9 { format!("{:.1}B", n / 1e9) } else { format!("{:.0}M", n / 1e6) }
+    }
+}
+
 impl Model {
     fn from_file(name: String, path: PathBuf) -> Option<Self> {
         let m = fs::metadata(&path).ok().filter(|m| m.is_file())?;
         let modified = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         Some(Self { name, path, draft: None, bytes: m.len(), modified, sha256: None })
+    }
+
+    /// Read the head of the file, not the weights. An error means that KVLM cannot run it.
+    pub fn facts(&self) -> Result<Facts> {
+        let g = Gguf::open(&self.path)?;
+        let c = ModelConfig::from_gguf(&g)?;
+        let tok = Tokenizer::from_gguf(&g)?;
+        // The names llama.cpp gives to its mixtures of formats.
+        let quant = match g.usize("general.file_type").unwrap_or(usize::MAX) {
+            0 => "F32",
+            1 => "F16",
+            2 => "Q4_0",
+            7 => "Q8_0",
+            8 => "Q5_0",
+            14 => "Q4_K_S",
+            15 => "Q4_K_M",
+            16 => "Q5_K_S",
+            17 => "Q5_K_M",
+            18 => "Q6_K",
+            32 => "BF16",
+            _ => "unknown",
+        };
+        Ok(Facts {
+            arch: c.arch.clone(),
+            parameters: g.tensors.values().map(|t| (t.cols * t.rows) as u64).sum(),
+            quant: quant.into(),
+            context: c.max_context.min(CONTEXT_LIMIT),
+            hidden: c.hidden,
+            format: tok.format,
+            thinks: tok.thinks(),
+            license: g.meta.get("general.license").and_then(Meta::as_str).unwrap_or_default().to_owned(),
+        })
     }
 
     /// Whether `name` means this model. A missing tag means `latest`, as with Ollama.
