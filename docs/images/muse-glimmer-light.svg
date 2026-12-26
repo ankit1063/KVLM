@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 236" width="880" height="236" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img" aria-label="Muse Glimmer 1.5 30B on an 8 GB card. Writing: KVLM 8.8, llama.cpp 6.6, Strata 3.4 tokens per second. Reading: KVLM 718, llama.cpp 277.">
+<rect width="880" height="236" rx="8" fill="#ffffff"/>
+<text x="24" y="36" font-size="18" font-weight="600" fill="#191919">Muse Glimmer 1.5, 30 billion parameters, on an 8 GB laptop card</text>
+<text x="24" y="72" font-size="14" font-weight="600" fill="#191919">Writing, tokens per second</text>
+<text x="24" y="92" font-size="12" fill="#666666">Six prompts</text>
+<line x1="102" x2="102" y1="108" y2="214" stroke="#e4e4e4"/>
+<text x="92" y="131" font-size="13" text-anchor="end" fill="#191919">KVLM</text>
+<path d="M102 114H335.6a4 4 0 0 1 4 4v16a4 4 0 0 1 -4 4H102z" fill="#257de0"/>
+<text x="347.6" y="131" font-size="14" font-weight="600" fill="#191919">8.8</text>
+<text x="92" y="165" font-size="13" text-anchor="end" fill="#191919">llama.cpp</text>
+<path d="M102 148H276.2a4 4 0 0 1 4 4v16a4 4 0 0 1 -4 4H102z" fill="#00b894"/>
+<text x="288.2" y="165" font-size="14" font-weight="400" fill="#666666">6.6</text>
+<text x="92" y="199" font-size="13" text-anchor="end" fill="#191919">Strata</text>
+<path d="M102 182H189.8a4 4 0 0 1 4 4v16a4 4 0 0 1 -4 4H102z" fill="#f2a600"/>
+<text x="201.8" y="199" font-size="14" font-weight="400" fill="#666666">3.4</text>
+<text x="452" y="72" font-size="14" font-weight="600" fill="#191919">Reading, tokens per second</text>
+<text x="452" y="92" font-size="12" fill="#666666">One prompt of 6,218 tokens. Strata: not measured.</text>
+<line x1="530" x2="530" y1="108" y2="214" stroke="#e4e4e4"/>
+<text x="520" y="131" font-size="13" text-anchor="end" fill="#191919">KVLM</text>
+<path d="M530 114H768.3a4 4 0 0 1 4 4v16a4 4 0 0 1 -4 4H530z" fill="#257de0"/>
+<text x="780.3" y="131" font-size="14" font-weight="600" fill="#191919">718</text>
+<text x="520" y="165" font-size="13" text-anchor="end" fill="#191919">llama.cpp</text>
+<path d="M530 148H619.5a4 4 0 0 1 4 4v16a4 4 0 0 1 -4 4H530z" fill="#00b894"/>
+<text x="631.5" y="165" font-size="14" font-weight="400" fill="#666666">277</text>
+</svg>

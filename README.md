@@ -10,7 +10,29 @@ Written in Rust, with a desktop app that shows what the engine does while it wri
 ![Rust](https://img.shields.io/badge/written%20in-Rust-e76624)
 [![MIT License](https://img.shields.io/badge/license-MIT-00a888)](LICENSE)
 
-[Download](#download) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Use it like Ollama](#use-kvlm-in-place-of-ollama) · [Limits](LIMITATIONS.md)
+[Muse Glimmer 30B](#a-30b-model-on-an-8-gb-laptop-card) · [Download](#download) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Use it like Ollama](#use-kvlm-in-place-of-ollama) · [Limits](LIMITATIONS.md)
+
+</div>
+
+## A 30B model on an 8 GB laptop card
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/muse-glimmer-dark.svg">
+  <img src="docs/images/muse-glimmer-light.svg" width="100%" alt="Muse Glimmer 1.5 30B: writing and reading speed of KVLM, llama.cpp and Strata. The numbers are in the table below.">
+</picture>
+
+Muse Glimmer 1.5 30B takes 15.7 GB in 4 bits, about twice the memory of the card. KVLM runs part of it on the processor and the rest on the card.
+
+| Tokens per second                |    KVLM | llama.cpp | Strata | KVLM against llama.cpp |
+| -------------------------------- | ------: | --------: | -----: | ---------------------: |
+| Writing, six prompts             | **8.8** |       6.6 |    3.4 |      1.3 times as fast |
+| Reading a prompt of 6,218 tokens | **718** |       277 |      – |      2.6 times as fast |
+
+Measured on 26 December 2026. KVLM and llama.cpp used the model's DFlash 2 drafter, llama.cpp with the best settings found. Strata ran with its automatic settings, which leave the drafter off on a card of this size; its reading of the long prompt was not measured.
+
+## The same question, side by side
+
+<div align="center">
 
 <img src="docs/images/race-lfm3-1.7b.gif" width="100%" alt="KVLM, llama.cpp and Ollama answer the same question with LFM3 1.7B, side by side">
 
@@ -80,6 +102,8 @@ Get the latest version from [Releases](https://github.com/ankit1063/KVLM/release
 | **Settings**             | Drafting, puzzle networks, cache precision and temperature                                                 |
 
 ## Benchmarks
+
+Six models that fit on the card. The larger Muse Glimmer 1.5 30B is [at the top of this page](#a-30b-model-on-an-8-gb-laptop-card).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
@@ -154,17 +178,6 @@ Milliseconds for a short question, median of 40. **Lower is better.**
 | Qwen3 4B   |     19.6 | **16.8** |  **16.8** |         – |
 | Gemma 3 4B | **18.8** |     31.1 |      43.6 |         – |
 | Qwen3 8B   |     33.3 |     28.8 |  **28.7** |         – |
-
-### A model larger than the graphics memory
-
-Muse Glimmer 1.5 30B in 4 bits (15.7 GB) on the 8 GB card, tokens per second.
-
-| Task                 |    KVLM | llama.cpp | Strata |
-| -------------------- | ------: | --------: | -----: |
-| Writing, six prompts | **8.8** |       6.6 |    3.4 |
-| Reading 6,218 tokens | **718** |       277 |      – |
-
-KVLM and llama.cpp used the DFlash 2 drafter, llama.cpp with the best settings found. Strata ran with its automatic settings, which leave the drafter off on a card of this size.
 
 ### How to read these numbers
 
