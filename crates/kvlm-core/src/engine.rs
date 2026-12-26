@@ -753,6 +753,8 @@ impl Engine {
             let split = self.split.as_mut().expect("only called for split models");
             let drafting = policy.draft(&self.cached);
             let mut copied = false;
+            let mut sure = vec![];
+            let begin = Instant::now();
             let tokens = if drafting {
                 let (len, end) = if run.params.copy_drafts { earlier.latest(&self.cached) } else { (0, 0) };
                 copied = len >= if self.model.has_draft() { trusted } else { 1 };
@@ -761,16 +763,21 @@ impl Engine {
                     let after = &self.cached[end..];
                     std::iter::once(next).chain(after.iter().copied().cycle()).take(block).collect()
                 } else if self.model.has_draft() {
-                    split.draft(&self.model, past, next)?
+                    let (mut tokens, likely) = split.draft(&self.model, past, next)?;
+                    tokens.truncate(split.lengths.choose(&likely));
+                    sure = likely;
+                    tokens
                 } else {
                     vec![next]
                 }
             } else {
                 vec![next]
             };
+            let drafted = Instant::now();
             split.start(&self.model, past, &tokens, penalty)?;
             crate::split::submit(&self.model, Pass::Verify { n: tokens.len() });
             let cands = self.model.read_candidates(tokens.len())?;
+            let seconds = drafted.elapsed().as_secs_f64();
             self.written = self.written.max(past + tokens.len());
 
             let mut ids = Vec::with_capacity(tokens.len());
@@ -784,6 +791,7 @@ impl Engine {
                     break;
                 }
             }
+            split.lengths.observe(tokens.len(), seconds, (drafted - begin).as_secs_f64(), &sure, ids.len() - 1);
             if copied {
                 run.stats.copied += 1;
                 // After a poor copy only a long match is trusted, until one works out again.

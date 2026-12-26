@@ -10,7 +10,7 @@ fn main() {
     let n = (gb * 1e9 / src.len() as f64).ceil() as usize;
     let all: Vec<Matrix> = (0..n).map(|_| Matrix::pack(&src, rows, cols, |r| r)).collect();
     let bytes: usize = all.iter().map(Matrix::bytes).sum();
-    for threads in [20, 16, 14, 12, 10, 8, 6] {
+    for threads in [20, 8] {
         let pool = Pool::new(threads);
         print!("{threads:2} threads:");
         for tokens in [1, 2, 4, 8, 16] {

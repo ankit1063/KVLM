@@ -7,6 +7,7 @@
 mod lanes;
 mod model;
 mod shader;
+mod upload;
 mod weights;
 mod wide;
 

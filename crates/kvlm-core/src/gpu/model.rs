@@ -5,6 +5,7 @@
 //! which allows several decode steps to be queued without reading anything back.
 
 use super::shader::Kernel;
+use super::upload::Upload;
 use super::weights::{self, Matrix, Stack};
 use super::{Buf, Gpu, MemKind};
 use crate::{cpu, skim};
@@ -525,8 +526,8 @@ impl GpuModel {
         let fixed = size(g, cfg.head) + drafter + scratch + long + SPARE + (192 << 20);
         // On the card a layer takes a little more than in the file.
         let layer = (size(g, "blk.0.") * 105 / 100).max(1);
-        // Vulkan also keeps the two buffers for visiting layers there.
-        let visitors = if gpu.lanes { 2 * layer } else { 0 };
+        // The buffers for visiting layers, if there is no way to keep them off the card.
+        let visitors = if gpu.lanes && Upload::new(gpu, 1 << 20).on_card { 2 * layer } else { 0 };
         let free = gpu.free_memory()?;
         let fit = (free.saturating_sub(fixed + visitors) / layer) as usize;
         ensure!(fit > 0, "this model leaves no room for a single layer on the {}", gpu.info.name);
@@ -1766,6 +1767,21 @@ impl GpuModel {
     pub fn read_draft(&self) -> Result<Vec<u32>> {
         let raw = self.read(self.s.state.raw(), 32, self.block() as u64 * 4)?;
         Ok(bytemuck::cast_slice(&raw).to_vec())
+    }
+
+    /// The same, and how likely the drafter finds each of them, given the one before.
+    pub(crate) fn read_sure_draft(&self) -> Result<(Vec<u32>, Vec<f32>)> {
+        let k = self.draft.as_ref().map_or(0, |d| d.cfg.top_k);
+        let (tokens, scores) = (self.read_draft()?, self.read_pair_scores()?);
+        let candidates = self.read_candidates((tokens.len() * k).div_ceil(TOP_K))?.concat();
+        let place = |t: usize| candidates[t * k..][..k].iter().position(|c| c.0 == tokens[t]).unwrap_or(0);
+        let sure = |t: usize| {
+            let before = if t == 1 { 0 } else { place(t - 1) };
+            let row = &scores[(t * k + before) * k..][..k];
+            1.0 / row.iter().map(|s| (s - row[place(t)]).exp()).sum::<f32>()
+        };
+        let sure = (1..tokens.len()).map(sure).collect();
+        Ok((tokens, sure))
     }
 
     /// Raw logits of the first output row.

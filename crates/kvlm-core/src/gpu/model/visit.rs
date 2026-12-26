@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::cpu::{
-    layers::Layers,
+    layers::{Layer as HostLayer, Layers},
     matrix::{Matrix as HostMatrix, Shared},
 };
 
@@ -25,7 +25,7 @@ pub(crate) struct Visits {
 /// Memory for the trip of one layer.
 struct Lane {
     /// Weights on their way to the card.
-    out: wgpu::Buffer,
+    out: Upload,
     /// Keys and values on their way back, and residuals for the drafter.
     back: wgpu::Buffer,
     /// The layer whose results are in `back`, and whether residuals follow the cache.
@@ -47,14 +47,6 @@ impl GpuModel {
     }
 
     pub(super) fn prepare_visits(gpu: &Arc<Gpu>, cfg: &ModelConfig, l: &LayerWeights) -> Visits {
-        let host = |label, size, usage| {
-            gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: usage | if label == "visitor" { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::COPY_DST },
-                mapped_at_creation: label == "visitor",
-            })
-        };
         let long = (VISIT_TOKENS * cfg.hidden * 4) as u64;
         let (_, bytes) = pieces(l);
         // The new part of a cache: at most this many tokens, or the whole window.
@@ -63,8 +55,13 @@ impl GpuModel {
             long: gpu.storage(MemKind::Scratch, "long residuals", long),
             lanes: (0..LANES)
                 .map(|_| Lane {
-                    out: host("visitor", bytes, wgpu::BufferUsages::MAP_WRITE),
-                    back: host("results", most + long, wgpu::BufferUsages::MAP_READ),
+                    out: Upload::new(gpu, bytes),
+                    back: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("results"),
+                        size: most + long,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
                     waiting: None,
                 })
                 .collect(),
@@ -169,18 +166,22 @@ impl GpuModel {
     fn send(&self, lane: &mut Lane, host: &Layers, il: usize) -> Result<()> {
         let (l, from) = (&self.layers[0], &host.layers[il]);
         let (pieces, bytes) = pieces(l);
-        let mut view = loop {
-            if let Ok(v) = lane.out.get_mapped_range_mut(..) {
-                break v;
+        lane.out.write(&self.gpu, |place| self.pack(place, &pieces, host, from))?;
+        lane.out.send(&self.gpu, |enc, buffer| {
+            for (i, p) in pieces.iter().enumerate() {
+                let end = pieces.get(i + 1).map_or(bytes, |p| p.at);
+                enc.copy_buffer_to_buffer(buffer, p.at, p.to.raw(), 0, end - p.at);
             }
-            self.gpu.device.poll(wgpu::PollType::Poll)?;
-            std::thread::yield_now();
-        };
-        let mut part = |piece: &Piece, at: usize, size: usize| {
-            let start = piece.at as usize + at;
-            let mut place = view.slice(start..start + size);
-            // SAFETY: the view outlives its use here, and each part is only written once.
-            unsafe { Shared::from_raw(place.as_raw_ptr().cast::<u8>().as_ptr(), size) }
+        });
+        Ok(())
+    }
+
+    /// Write the layer `from` as the card wants it.
+    fn pack(&self, place: &Shared<u8>, pieces: &[Piece], host: &Layers, from: &HostLayer) {
+        let l = &self.layers[0];
+        let part = |piece: &Piece, at: usize, size: usize| {
+            // SAFETY: every part is only written once.
+            Shared::new(unsafe { place.part(piece.at as usize + at, size) })
         };
         let mut pieces_left = pieces.iter();
         let mut stack = |s: &Stack, matrices: &[&HostMatrix]| {
@@ -201,19 +202,9 @@ impl GpuModel {
         for norm in norms.into_iter().flatten() {
             let piece = pieces_left.next().expect("as listed");
             let bytes: &[u8] = bytemuck::cast_slice(norm);
-            view.slice(piece.at as usize..piece.at as usize + bytes.len()).copy_from_slice(bytes);
+            // SAFETY: as above.
+            unsafe { place.part(piece.at as usize, bytes.len()) }.copy_from_slice(bytes);
         }
-        drop(view);
-        lane.out.unmap();
-        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        for (i, p) in pieces.iter().enumerate() {
-            let end = pieces.get(i + 1).map_or(bytes, |p| p.at);
-            enc.copy_buffer_to_buffer(&lane.out, p.at, p.to.raw(), 0, end - p.at);
-        }
-        // Free again as soon as the card has its copy.
-        enc.map_buffer_on_submit(&lane.out, wgpu::MapMode::Write, .., |_| {});
-        self.gpu.queue.submit([enc.finish()]);
-        Ok(())
     }
 
     /// Bytes of keys and of values per position.

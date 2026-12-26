@@ -25,6 +25,92 @@ pub(crate) struct Split {
     first: usize,
     h: Vec<f32>,
     features: Features,
+    pub lengths: Lengths,
+}
+
+/// Chooses how much of a draft gets checked.
+///
+/// Every token more takes the processor longer, and is lost if one before it was wrong. So this
+/// learns the time of a step by its length, and how often the drafter is right when it is so and so
+/// sure of itself, and takes the length with the most tokens per second. The idea of paying for a
+/// check only what it is worth is from chonk.cpp (MIT).
+pub(crate) struct Lengths {
+    /// Tokens seen and kept, by the drafter's own estimate of being right.
+    tried: [[f64; 2]; 10],
+    /// Sums for a straight line through the times: weight, n, n * n, t, n * t.
+    sums: [f64; 5],
+    /// Seconds for a draft.
+    draft: f64,
+}
+
+/// The time for `n` tokens compared with that for one, where memory is the limit.
+fn usual(n: f64) -> f64 {
+    0.93 + 0.07 * n
+}
+
+impl Default for Lengths {
+    fn default() -> Self {
+        Self { tried: [[0.0; 2]; 10], sums: [0.0; 5], draft: 0.0 }
+    }
+}
+
+impl Lengths {
+    fn class(sure: f32) -> usize {
+        ((sure * 10.0) as usize).min(9)
+    }
+
+    /// How often a token like this one is right. Starts with what the drafter thinks.
+    fn right(&self, sure: f32) -> f64 {
+        let [seen, kept] = self.tried[Self::class(sure)];
+        (kept + 4.0 * sure as f64) / (seen + 4.0)
+    }
+
+    fn seconds(&self, n: f64) -> f64 {
+        let [w, x, xx, t, xt] = self.sums;
+        if w == 0.0 {
+            return usual(n);
+        }
+        let slope = ((w * xt - x * t) / (w * xx - x * x)).max(0.0);
+        (t - slope * x) / w + slope * n
+    }
+
+    /// How many tokens to check: the last one that is certain and some of the draft.
+    pub fn choose(&self, sure: &[f32]) -> usize {
+        let (mut all_right, mut gain) = (1.0, 1.0);
+        let mut best = (1, 0.0);
+        for (i, &s) in sure.iter().enumerate() {
+            all_right *= self.right(s);
+            gain += all_right;
+            let speed = gain / (self.draft + self.seconds(i as f64 + 2.0));
+            if speed > best.1 {
+                best = (i + 2, speed);
+            }
+        }
+        best.0
+    }
+
+    /// The step with `n` tokens took `seconds`, and `kept` of its drafted tokens were right.
+    /// `sure` is empty if they were not from the drafter.
+    pub fn observe(&mut self, n: usize, seconds: f64, draft: f64, sure: &[f32], kept: usize) {
+        if n > 1 && !sure.is_empty() {
+            self.draft = if self.draft == 0.0 { draft } else { self.draft + 0.1 * (draft - self.draft) };
+            for (i, &s) in sure.iter().take(n - 1).enumerate().take_while(|(i, _)| *i <= kept) {
+                let class = &mut self.tried[Self::class(s)];
+                *class = class.map(|v| v * 0.99);
+                class[0] += 1.0;
+                class[1] += (i < kept) as usize as f64;
+            }
+        }
+        // If all steps were equally long there would be no line. So a little of what is usual is
+        // always mixed in.
+        self.sums = self.sums.map(|s| s * 0.95);
+        let scale = seconds / usual(n as f64);
+        for (w, n, t) in [(1.0, n as f64, seconds), (0.05, 1.0, scale * usual(1.0)), (0.05, 16.0, scale * usual(16.0))] {
+            for (sum, v) in self.sums.iter_mut().zip([1.0, n, n * n, t, n * t]) {
+                *sum += w * v;
+            }
+        }
+    }
 }
 
 /// What the drafter gets to see of a batch: the inputs of some layers, rounded to 8 bits.
@@ -66,6 +152,7 @@ impl Split {
             layers: Layers::load(&g, &model.cfg, first + 1, progress)?,
             g,
             first,
+            lengths: Lengths::default(),
             h: vec![],
             features: Features {
                 targets: model.draft_config().map_or(vec![], |d| d.target_layers.clone()),
@@ -101,8 +188,9 @@ impl Split {
         Ok(())
     }
 
-    /// Let the drafter guess what follows `last`, the token at position `past`.
-    pub fn draft(&mut self, model: &GpuModel, past: usize, last: u32) -> Result<Vec<u32>> {
+    /// Let the drafter guess what follows `last`, the token at position `past`. Also says how sure
+    /// it is of each guess.
+    pub fn draft(&mut self, model: &GpuModel, past: usize, last: u32) -> Result<(Vec<u32>, Vec<f32>)> {
         let mask = model.draft_config().map_or(0, |d| d.mask_token);
         let mut tokens = vec![mask; model.block()];
         tokens[0] = last;
@@ -110,7 +198,7 @@ impl Split {
         model.write_state(StateHead { past: past as u32, n: 1, penalty: 1.0, ..Default::default() }, &[last]);
         model.write_residuals(&self.h);
         submit(model, Pass::Draft);
-        model.read_draft()
+        model.read_sure_draft()
     }
 
     /// Run the layers of the processor on `tokens`, and hand over to the card. The next pass of
