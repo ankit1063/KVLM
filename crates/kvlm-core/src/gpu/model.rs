@@ -217,7 +217,7 @@ impl Scan {
         let (scan, combine, n) = if t > TILE {
             (&self.many, &self.combine_whole, 1)
         } else {
-            let n = parts(reach, self.window, self.slots);
+            let n = parts(reach, self.window, self.slots, self.heads);
             (if t == 1 { &self.one } else { &self.few }, &self.combine_split, n)
         };
         run(scan, [t.div_ceil(TILE), self.heads, n]);
@@ -228,10 +228,16 @@ impl Scan {
 /// The most stretches a split scan has.
 const MAX_PARTS: u32 = 32;
 
+/// Positions in the shortest stretch. Few heads leave most of the GPU idle, so they are split
+/// further: one token of Gemma 3 1B, which has 4, then takes less than half the time.
+fn least_stretch(heads: u32) -> u32 {
+    if heads <= 8 { 64 } else { 256 }
+}
+
 /// How many stretches cover what a token may look at. `reach` is an upper bound for the length
 /// of the context. Has to agree with `stretch` and `origin` in attention.wgsl.
-fn parts(reach: u32, window: u32, slots: u32) -> u32 {
-    let stretch = (slots.div_ceil(2048) * 64).max(256);
+fn parts(reach: u32, window: u32, slots: u32, heads: u32) -> u32 {
+    let stretch = (slots.div_ceil(2048) * 64).max(least_stretch(heads));
     let n = if reach <= window { reach.div_ceil(stretch) } else { (window + TILE).div_ceil(stretch) + 1 };
     n.clamp(1, MAX_PARTS)
 }
@@ -1008,6 +1014,7 @@ impl GpuModel {
                         ("COMBINE", combine as u32),
                         ("SPLIT", split as u32),
                         ("TOKENS", tokens),
+                        ("LEAST_STRETCH", least_stretch(heads)),
                     ],
                 ]
                 .concat(),

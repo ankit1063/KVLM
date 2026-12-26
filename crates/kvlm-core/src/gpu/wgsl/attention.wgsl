@@ -29,11 +29,11 @@ fn past() -> u32 { return cached(st.past, st.skipped[p.section], st.picked); }
 @group(0) @binding(3) var<storage, read_write> vc: array<u32>;
 //#endif
 
-// Positions in one stretch. With SPLIT that is 256, or more once 32 stretches are not enough
+// Positions in one stretch. With SPLIT that is LEAST_STRETCH, or more once 32 stretches are not enough
 // for the whole cache; without it a single stretch covers everything. `parts` in model.rs has
 // to agree.
 //#if SPLIT
-fn stretch() -> u32 { return max(256u, (p.slots + 2047u) / 2048u * 64u); }
+fn stretch() -> u32 { return max(LEAST_STRETCH, (p.slots + 2047u) / 2048u * 64u); }
 //#else
 fn stretch() -> u32 { return 0x40000000u; }
 //#endif
