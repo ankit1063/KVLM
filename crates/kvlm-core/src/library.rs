@@ -206,26 +206,31 @@ fn ollama_dir() -> Option<PathBuf> {
     own.or_else(|| Some(PathBuf::from(home()?).join(".ollama").join("models"))).filter(|d| d.is_dir())
 }
 
-/// Read the manifests, which lie in `manifests/<host>/<owner>/<model>/<tag>`.
+/// Read the manifests, which lie in `manifests/<host>/<owner>/<model>/<tag>`. Newer versions of Ollama
+/// write to `manifests-v2` and leave older ones where they are.
 fn ollama(dir: &Path) -> Vec<Model> {
-    let mut out = vec![];
+    let mut out: Vec<Model> = vec![];
     let entries = |p: &Path| -> Vec<(String, PathBuf)> {
         let all = fs::read_dir(p).into_iter().flatten().flatten();
         all.map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect()
     };
-    for (host, p) in entries(&dir.join("manifests")) {
+    for (host, p) in ["manifests-v2", "manifests"].iter().flat_map(|d| entries(&dir.join(d))) {
         for (owner, p) in entries(&p) {
             for (model, p) in entries(&p) {
                 for (tag, p) in entries(&p) {
                     // Ollama leaves its own host and library out of the names it shows.
                     let front = match (host.as_str(), owner.as_str()) {
-                        ("registry.ollama.ai", "library") => String::new(),
-                        ("registry.ollama.ai", o) => format!("{o}/"),
+                        ("ollama.com" | "registry.ollama.ai", "library") => String::new(),
+                        ("ollama.com" | "registry.ollama.ai", o) => format!("{o}/"),
                         (h, o) => format!("{h}/{o}/"),
                     };
+                    let name = format!("{front}{model}:{tag}");
+                    if out.iter().any(|m| m.name == name) {
+                        continue;
+                    }
                     let text = fs::read_to_string(&p).unwrap_or_default();
                     out.extend(blob(dir, &text).and_then(|(path, sha)| {
-                        Some(Model { sha256: Some(sha), ..Model::from_file(format!("{front}{model}:{tag}"), path)? })
+                        Some(Model { sha256: Some(sha), ..Model::from_file(name, path)? })
                     }));
                 }
             }
@@ -270,6 +275,32 @@ mod tests {
         assert!(!shape(true, Some("qwen3"), Some(28), 2560).fits(&model, true));
         assert!(shape(true, None, None, 2560).fits(&model, true) && !shape(true, None, None, 2560).fits(&model, false));
         assert!(!shape(true, None, None, 4096).fits(&model, true));
+    }
+
+    #[test]
+    fn both_manifest_folders() {
+        let dir = std::env::temp_dir().join(format!("kvlm-manifests-{}", std::process::id()));
+        let write = |p: &str, text: &str| {
+            let p = dir.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        let (old, new) = ("0".repeat(64), "1".repeat(64));
+        let manifest = |sha: &str| {
+            format!(r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{sha}"}}]}}"#)
+        };
+        for sha in [&old, &new] {
+            write(&format!("blobs/sha256-{sha}"), "");
+        }
+        write("manifests/registry.ollama.ai/library/a/1b", &manifest(&old));
+        write("manifests/registry.ollama.ai/library/b/1b", &manifest(&old));
+        write("manifests-v2/ollama.com/library/b/1b", &manifest(&new));
+        write("manifests-v2/ollama.com/someone/c/latest", &manifest(&new));
+        let mut found: Vec<_> = ollama(&dir).into_iter().map(|m| (m.name, m.sha256.unwrap())).collect();
+        fs::remove_dir_all(&dir).unwrap();
+        found.sort();
+        let want = [("a:1b", &old), ("b:1b", &new), ("someone/c:latest", &new)];
+        assert_eq!(found, want.map(|(n, s)| (n.to_owned(), s.clone())));
     }
 
     #[test]
