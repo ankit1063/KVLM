@@ -41,6 +41,8 @@ pub enum ChatFormat {
     Gemma,
     /// `[INST] ... [/INST] reply</s>`. `system` tells whether system messages have tags too.
     Mistral { system: bool },
+    /// `<|start|>role to=recipient<|message|> ... <|eot|>`, where reasoning is addressed to `self`.
+    Muse,
 }
 
 /// Whether a model reasons in `<think>` tags before it answers.
@@ -67,6 +69,8 @@ impl ChatFormat {
         };
         Some(if arch == "lfm3" {
             Self::Lfm
+        } else if has("<|start|>") && has("<|message|>") && has("<|eom|>") {
+            Self::Muse
         } else if has("<|im_start|>") {
             Self::ChatMl { thinks }
         } else if has("<|start_header_id|>") {
@@ -82,7 +86,7 @@ impl ChatFormat {
 
     pub fn thinks(self) -> Thinks {
         match self {
-            Self::Lfm => Thinks::OnRequest,
+            Self::Lfm | Self::Muse => Thinks::OnRequest,
             Self::ChatMl { thinks } => thinks,
             _ => Thinks::Never,
         }
@@ -137,8 +141,37 @@ pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Re
     let system = messages.iter().find(|(_, m)| m.role == Role::System).map(|(_, m)| m.content.trim());
     let mut lead = system.map_or(String::new(), |s| format!("{s}\n\n"));
 
+    if format == ChatFormat::Muse {
+        let own = system.filter(|s| !s.is_empty()).map_or(String::new(), |s| format!("{s}\n\n"));
+        // The makers' levels are 8, 32, 256 and 512. The highest ones think for many minutes on
+        // a computer of one's own.
+        let strength = if thinking { 32 } else { 8 };
+        p.marks("<|start|>system<|message|>").text(&format!(
+            "You are an open source large language model trained by Meta Superintelligence Labs\n\n\
+             Knowledge cutoff: 2026-02-28.\n\nCurrent date: {}.\n\n{own}Reasoning strength: {strength}.\n\n{MUSE_RECIPIENTS}",
+            today()
+        ));
+        p.marks("<|eot|>");
+    }
     for (i, m) in messages {
         match format {
+            ChatFormat::Muse => {
+                match m.role {
+                    Role::System => continue,
+                    Role::User => p.marks("<|start|>user<|message|>").text(&m.content),
+                    Role::Tool => p
+                        .marks("<|start|>tool result<|message|><tool_output name=\"result\">\n")
+                        .text(&m.content)
+                        .marks("\n</tool_output>"),
+                    Role::Assistant => {
+                        if recent(i) && !m.thinking.is_empty() {
+                            p.marks("<|start|>assistant to=self<|message|>").text(&m.thinking).marks("<|eom|>");
+                        }
+                        p.marks("<|start|>assistant to=user<|message|>").text(&m.content)
+                    }
+                };
+                p.marks("<|eot|>");
+            }
             ChatFormat::Lfm => {
                 p.marks("<|im_start|>");
                 match m.role {
@@ -224,8 +257,40 @@ pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Re
         ChatFormat::Llama3 => _ = p.marks("<|start_header_id|>assistant<|end_header_id|>\n\n"),
         ChatFormat::Gemma => _ = p.marks("<start_of_turn>model\n"),
         ChatFormat::Mistral { .. } => {}
+        ChatFormat::Muse => {
+            p.marks(&format!("<|start|>assistant to={}<|message|>", if thinking { "self" } else { "user" }));
+        }
     }
     Ok(p.ids)
+}
+
+/// What Muse Glimmer's template says about the recipients of a message, without tools.
+const MUSE_RECIPIENTS: &str = "Use the appropriate recipient for each message:
+
+- \"self\": private reasoning and tool planning.
+- \"commentary\": user-visible intermediate updates while the assistant will continue working, \
+including messages sent to the user before or between tool calls.
+- \"user\": messages that end the assistant turn, such as a completed response or clarification \
+question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: \"self\", \"commentary\", \"user\".";
+
+/// The date as `2026-12-26`, in UTC.
+fn today() -> String {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    date(since.as_secs() / 86400)
+}
+
+/// The date so many days after the start of 1970. Counts from a March in the year 0, so that leap
+/// days come last in their year.
+fn date(days: u64) -> String {
+    let n = days + 719_468;
+    let (era, day) = (n / 146_097, n % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let (d, m) = (day - (153 * month + 2) / 5 + 1, if month < 10 { month + 3 } else { month - 9 });
+    format!("{:04}-{m:02}-{d:02}", year + era * 400 + (m <= 2) as u64)
 }
 
 /// Split generated text into reasoning and answer. `thinking` tells whether the prompt left
@@ -247,7 +312,14 @@ pub fn split_reply(text: &str, thinking: bool) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::split_reply;
+    use super::{date, split_reply};
+
+    #[test]
+    fn dates() {
+        for (days, text) in [(0, "1970-01-01"), (11_016, "2000-02-29"), (20_813, "2026-12-26"), (47_540, "2100-02-28"), (47_541, "2100-03-01")] {
+            assert_eq!(date(days), text);
+        }
+    }
 
     #[test]
     fn replies_split_at_the_end_of_reasoning() {

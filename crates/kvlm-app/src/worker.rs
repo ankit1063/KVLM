@@ -7,7 +7,7 @@ use kvlm_core::{
     gpu::MemoryUse,
     library::{self, Facts},
     looped::{Puzzle, Solution},
-    tokenizer::StreamDecoder,
+    tokenizer::Reader,
 };
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -198,13 +198,13 @@ fn generate(
     let prompt = build_prompt(&e.tokenizer, messages, thinking)?;
     // The callback cannot borrow the engine's own tokenizer while it generates.
     let tok = e.tokenizer.clone();
-    let mut decoder = StreamDecoder::default();
+    let mut reader = Reader::new(tok.clone(), e.tokenizer.reasons(thinking));
     let mut rounds = 0;
     e.generate(&prompt, params, |ev| {
         send(match ev {
             Event::Prompt { done, total } => Update::Prompt { done, total },
             Event::Tokens { ids, stats } => {
-                let text = ids.iter().filter(|&&t| !tok.is_end(t)).map(|&t| decoder.push(tok.piece(t))).collect();
+                let text = ids.iter().filter(|&&t| !tok.is_end(t)).map(|&t| reader.push(t)).collect();
                 let drafted = stats.rounds > rounds;
                 rounds = stats.rounds;
                 Update::Tokens { text, gained: ids.len(), drafted, stats: stats.clone() }

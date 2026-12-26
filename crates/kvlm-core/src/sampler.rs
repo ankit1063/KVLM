@@ -26,7 +26,7 @@ impl SamplingParams {
         match arch {
             "qwen3" if thinking => p(0.6, 20, 0.95),
             "qwen3" => p(0.7, 20, 0.8),
-            "gemma3" => p(1.0, 64, 0.95),
+            "gemma3" | "muse-glimmer" => p(1.0, 64, 0.95),
             "llama" => p(0.6, 50, 0.9),
             "mistral3" => p(0.15, 50, 1.0),
             _ => Self::default(),

@@ -9,6 +9,14 @@ struct Params { width: u32, offset: u32, x_stride: u32, pad: u32 }
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let i = wg.x * (p.width / 4u) + li * 2u;
-    quantize8(li, wg.x * p.x_stride + p.offset, h[i], h[i + 1u]);
+    // wg.y walks the width in steps of 2048. What follows it belongs to the next layer.
+    let first = wg.y * 2048u;
+    var a = vec4<f32>(0.0);
+    var b = vec4<f32>(0.0);
+    if (first + li * 8u < p.width) {
+        let i = (wg.x * p.width + first) / 4u + li * 2u;
+        a = h[i];
+        b = h[i + 1u];
+    }
+    quantize_some(li, wg.x * p.x_stride + p.offset + wg.y * 64u, a, b, (p.width - first) / 32u);
 }

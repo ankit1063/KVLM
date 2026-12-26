@@ -6,6 +6,7 @@
 //! * [`tokenizer`] byte-level BPE and SentencePiece with special tokens, plus streaming decode
 //! * [`config`]    typed hyper-parameters for the target model and its drafter
 //! * [`reference`] slow, simple CPU forward pass: the correctness oracle for the GPU
+//! * [`cpu`]       matrix products and whole layers on the processor, for models that exceed the GPU
 //! * [`gpu`]       wgpu device, WGSL kernels and the GPU model graph
 //! * [`sampler`]   temperature / top-k / top-p / repetition penalty
 //! * [`engine`]    prefill, decode and DFlash 2 speculative loops, with statistics
@@ -18,6 +19,7 @@
 pub mod fetch;
 pub mod chat;
 pub mod config;
+pub mod cpu;
 pub mod engine;
 pub mod gguf;
 pub mod gpu;
@@ -28,6 +30,7 @@ pub mod reference;
 pub mod sampler;
 #[doc(hidden)]
 pub mod skim;
+mod split;
 pub mod tokenizer;
 
 pub use engine::{Engine, EngineOptions, Event, GenParams, GenStats, Speculation, StopReason};

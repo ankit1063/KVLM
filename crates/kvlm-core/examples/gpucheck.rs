@@ -1,6 +1,6 @@
 //! Developer tool: compare the GPU's logits with the CPU reference, then profile the kernels.
 //! `cargo run --release --example gpucheck -- model.gguf [draft.gguf|-] [gpu index] [f16|q8|q4] [context length]`
-use kvlm_core::{config::ModelConfig, gguf::Gguf, gpu::*, reference, tokenizer::Tokenizer};
+use kvlm_core::{config::{DraftConfig, ModelConfig}, gguf::Gguf, gpu::*, reference, tokenizer::Tokenizer};
 
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -37,6 +37,22 @@ fn main() -> anyhow::Result<()> {
     let raw = m.read_candidates(1)?;
     for (id, logit) in raw[0].iter().take(8) {
         println!("{id:>7} gpu {logit:>8.4} cpu {:>8.4} {:?}", want[*id as usize], tok.decode(&[*id]));
+    }
+    if let Some(d) = &d {
+        // What the drafter proposes, given the same start.
+        let dc = DraftConfig::from_gguf(d, &cfg)?;
+        let out = reference::forward(&g, &cfg, &ids)?;
+        let first = raw[0][0].0;
+        let l = reference::draft(&g, &cfg, d, &dc, &out.layer_inputs, first)?;
+        m.write_state(StateHead { past: ids.len() as u32, n: 1, penalty: 1.0, ..Default::default() }, &[first]);
+        step(&m, Pass::Draft);
+        let raw = m.read_candidates(dc.block.div_ceil(4))?.concat();
+        for t in 1..dc.block {
+            let g: Vec<_> = raw[t * 16..][..16].iter().collect();
+            let same = g.iter().filter(|c| l.candidates[t - 1].contains(&c.0)).count();
+            println!("  place {t}: {same} of 16 candidates agree, best gpu {:?} cpu {}", g[0], l.candidates[t - 1][0]);
+        }
+        println!("draft gpu {:?}\ndraft cpu {:?}", m.read_draft()?, l.best_path());
     }
     m.reserve(past + 256)?;
     for p in [Pass::Decode, Pass::Draft, Pass::Speculate, Pass::Prompt { n: 2, sample: true }, Pass::Prompt { n: 4, sample: true }, Pass::Prompt { n: 8, sample: true }, Pass::Prompt { n: 16, sample: true }, Pass::Prompt { n: 256, sample: false }] {

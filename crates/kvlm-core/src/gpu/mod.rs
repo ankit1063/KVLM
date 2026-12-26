@@ -10,7 +10,7 @@ mod shader;
 mod weights;
 mod wide;
 
-pub(crate) use model::{CONTEXT_LIMIT, SHORTEST_COPY_ALONE};
+pub(crate) use model::{CONTEXT_LIMIT, SHORTEST_COPY, SHORTEST_COPY_ALONE, VISIT_TOKENS};
 pub use model::{GpuModel, KvPrecision, MAX_BATCH, OUT_RING, Pass, StateHead, TOP_K};
 
 use anyhow::{Context, Result, ensure};
@@ -353,6 +353,22 @@ impl Gpu {
             anyhow::bail!("{e}");
         }
         Ok(made)
+    }
+
+    /// How much memory the system would still give us, found by asking for it.
+    pub(crate) fn free_memory(self: &Arc<Self>) -> Result<u64> {
+        const PART: u64 = 64 << 20;
+        const ENOUGH: usize = 1024;
+        let mut parts = vec![];
+        while parts.len() < ENOUGH
+            && let Ok(part) = self.fitting(|| self.storage(MemKind::Scratch, "test", PART))
+        {
+            parts.push(part);
+        }
+        let free = parts.len() as u64 * PART;
+        drop(parts);
+        self.wait()?;
+        Ok(free)
     }
 
     pub fn wait(&self) -> Result<()> {

@@ -17,7 +17,7 @@ use kvlm_core::{
     chat::{Message, Role, Thinks, build_prompt},
     gpu::Gpu,
     library::{self, Facts},
-    tokenizer::{StreamDecoder, Tokenizer},
+    tokenizer::{Reader, Tokenizer},
 };
 use serde_json::Value;
 use std::{
@@ -239,7 +239,7 @@ impl Server {
         let (_, e) = guard.as_mut().context("the model is not loaded")?;
         let tok = e.tokenizer.clone();
         let prompt = ask.prompt.tokens(&tok, ask.thinking)?;
-        let mut decoder = StreamDecoder::default();
+        let mut reader = Reader::new(tok.clone(), ask.thinking);
         let mut split = Splitter::new(ask.thinking, &ask.stop, &ask.tools);
         let raw = matches!(ask.prompt, Prompt::Raw(_));
         // Spaces at the start belong to the text there.
@@ -257,7 +257,7 @@ impl Server {
                     split.thinking = Some(t) == open && !split.started;
                     split.stopped |= Some(t) == close && split.started && split.tools.is_empty();
                 } else {
-                    split.push(&decoder.push(tok.piece(t)), false, &mut new);
+                    split.push(&reader.push(t), false, &mut new);
                 }
                 if split.stopped {
                     break;

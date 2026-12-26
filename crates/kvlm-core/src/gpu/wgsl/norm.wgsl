@@ -47,8 +47,8 @@ fn total(li: u32, v: f32) -> f32 {
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     var src = wg.x;
 //#if LAST
-    // Only the last `out_rows` tokens of the batch need logits.
-    src = st.n - p.out_rows + wg.x;
+    // Only the last `out_rows` tokens of the batch need logits, or with 0 all of them.
+    src = select(st.n - p.out_rows, 0u, p.out_rows == 0u) + wg.x;
 //#endif
     let from_h = src * (p.width / 4u);
     // Each lane owns eight values of every 2048. Past the end of the width they stay zero.
@@ -74,7 +74,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             square = dot_add(yb, yb, dot_add(ya, ya, square));
         }
     }
-    r = inverseSqrt(fma(total(li, square), 1.0 / f32(p.width), EPS));
+    r = inverseSqrt(fma(total(li, square), 1.0 / f32(p.width), POST_EPS));
 //#endif
     for (var c = 0u; c < CHUNKS; c++) {
         let i = c * 512u + li * 2u;

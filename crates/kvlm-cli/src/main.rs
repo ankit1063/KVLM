@@ -7,7 +7,7 @@ use kvlm_core::{
     Engine, EngineOptions, Event, GenParams, KvPrecision, Model, SamplingParams, Speculation,
     chat::{Message, Role, build_prompt},
     fetch, gpu, library, looped,
-    tokenizer::StreamDecoder,
+    tokenizer::Reader,
 };
 use std::io::Write;
 
@@ -175,10 +175,10 @@ fn run(o: &Options) -> Result<()> {
     let sampling = if o.greedy { SamplingParams::greedy() } else { SamplingParams::recommended(&e.config().arch, e.tokenizer.reasons(o.thinking)) };
     let params = GenParams { sampling, speculation: o.draft, max_tokens: o.max.unwrap_or(4096), copy_drafts: o.copy, ..Default::default() };
     let tok = e.tokenizer.clone();
-    let mut decoder = StreamDecoder::default();
+    let mut reader = Reader::new(tok.clone(), tok.reasons(o.thinking));
     let stats = e.generate(&prompt, &params, |ev| {
         if let Event::Tokens { ids, .. } = ev {
-            let text: String = ids.iter().filter(|&&t| !tok.is_end(t)).map(|&t| decoder.push(tok.piece(t))).collect();
+            let text: String = ids.iter().filter(|&&t| !tok.is_end(t)).map(|&t| reader.push(t)).collect();
             print!("{text}");
             // A closed pipe means nobody is reading any more.
             return std::io::stdout().flush().is_ok();

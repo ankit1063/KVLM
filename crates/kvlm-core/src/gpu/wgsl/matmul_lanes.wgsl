@@ -55,6 +55,11 @@ fn highest(v: vec4<f32>, id: u32) -> vec2<f32> {
 // instructions here.
 fn product(a: vec4<u32>, b: vec2<u32>) -> vec4<i32> { return vec4<i32>(a) + vec4<i32>(b.xyxy); }
 
+//#if SHAPED
+// What some models do to their output: a factor, then a tanh that flattens it.
+fn shape_logits(v: vec4<f32>) -> vec4<f32> { return tanh(v * (LOGIT_SCALE / LOGIT_CAP)) * LOGIT_CAP; }
+//#endif
+
 @compute @workgroup_size(32 * PARTS)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let lane = li & 31u;
@@ -139,6 +144,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         // Rows g, g + 8, g + 16 and g + 24 of both tokens.
         var a = vec4<f32>(upper_$j.xz, lower_$j.xz);
         var b = vec4<f32>(upper_$j.yw, lower_$j.yw);
+//#if SHAPED
+        a = shape_logits(a);
+        b = shape_logits(b);
+//#endif
 //#if HEAD
         let marks = vec4<u32>(seen[group]) >> (vec4<u32>(0u, 8u, 16u, 24u) + g);
         let marked = (marks & vec4<u32>(1u)) == vec4<u32>(1u);

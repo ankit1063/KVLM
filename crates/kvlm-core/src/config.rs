@@ -31,8 +31,18 @@ pub enum Activation {
     Gelu,
 }
 
+/// Sigmoid gates on the output of attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    None,
+    /// One for each head.
+    Head,
+    /// One for each value.
+    Value,
+}
+
 /// Architectures (`general.architecture`) whose layers KVLM knows.
-pub const ARCHITECTURES: [&str; 5] = ["lfm3", "llama", "mistral3", "qwen3", "gemma3"];
+pub const ARCHITECTURES: [&str; 6] = ["lfm3", "llama", "mistral3", "qwen3", "gemma3", "muse-glimmer"];
 
 /// A decoder-only model: attention or convolution, then a gated feed-forward layer.
 ///
@@ -45,6 +55,8 @@ pub struct ModelConfig {
     pub ffn: usize,
     pub vocab: usize,
     pub norm_eps: f32,
+    /// The same for the norms on the output of attention and of the feed-forward layer.
+    pub post_norm_eps: f32,
     pub max_context: usize,
     pub attn: AttnShape,
     /// 0 when no layer is [`LayerKind::Sliding`].
@@ -57,10 +69,14 @@ pub struct ModelConfig {
     pub activation: Activation,
     /// Factor on the token embeddings.
     pub embed_scale: f32,
+    /// Each embedding is divided by its root mean square.
+    pub embed_norm: bool,
+    /// Factor on the output, and the height at which a tanh flattens it, or 0.
+    pub logit_scale: f32,
+    pub logit_cap: f32,
     /// Queries and keys are normalised per head.
     pub qk_norm: bool,
-    /// One sigmoid gate per head on the output of attention.
-    pub gated_attention: bool,
+    pub gate: Gate,
     /// The output of each layer is normalised before it is added.
     pub post_norm: bool,
     /// The queries and keys of Llama files pair neighbouring values for the rotary embedding,
@@ -134,22 +150,35 @@ impl ModelConfig {
             factors
         };
 
+        let muse = arch == "muse-glimmer";
+        let norm_eps = g.f32(&key("attention.layer_norm_rms_epsilon"))?;
+        let gate = match g.tensors.iter().find(|(n, _)| n.starts_with("blk.") && n.ends_with("attn_gate.weight")) {
+            None => Gate::None,
+            Some((_, t)) if t.rows == heads => Gate::Head,
+            Some((_, t)) if t.rows == heads * attn.head_dim => Gate::Value,
+            Some((n, t)) => anyhow::bail!("{n} has {} rows, neither one per head nor one per value", t.rows),
+        };
         let cfg = Self {
             name: g.meta.get("general.name").and_then(Value::as_str).unwrap_or(&arch).to_owned(),
             hidden,
             ffn: g.usize(&key("feed_forward_length"))?,
             vocab: g.tensor("token_embd.weight")?.0.rows,
-            norm_eps: g.f32(&key("attention.layer_norm_rms_epsilon"))?,
+            norm_eps,
+            post_norm_eps: if muse { 1e-8 } else { norm_eps },
             max_context,
             attn,
             sliding_window: if sliding.contains(&true) { window } else { 0 },
             conv_kernel: if kv.contains(&0) { g.usize(&key("shortconv.l_cache"))? } else { 0 },
-            rope: rope_freqs(base, attn.head_dim, factors.as_deref()),
+            // Muse Glimmer tells positions apart only within the sliding window.
+            rope: if muse { vec![0.0; attn.head_dim / 2] } else { rope_freqs(base, attn.head_dim, factors.as_deref()) },
             rope_sliding: rope_freqs(base_sliding, attn.head_dim, None),
             activation: if arch == "gemma3" { Activation::Gelu } else { Activation::Silu },
             embed_scale: if arch == "gemma3" { (hidden as f32).sqrt() } else { 1.0 },
+            embed_norm: muse,
+            logit_scale: float("logit_scale").filter(|_| muse).unwrap_or(1.0),
+            logit_cap: float("final_logit_softcapping").filter(|_| muse).unwrap_or(0.0),
             qk_norm: has_any(g, "attn_q_norm.weight"),
-            gated_attention: has_any(g, "attn_gate.weight"),
+            gate,
             post_norm: has("blk.0.post_ffw_norm.weight"),
             rope_neighbours: matches!(arch.as_str(), "llama" | "mistral3"),
             head: if has("output.weight") { "output.weight" } else { "token_embd.weight" },
@@ -169,7 +198,7 @@ impl ModelConfig {
         } else {
             names.extend(["attn_q", "attn_k", "attn_v", "attn_output"]);
             names.extend(if self.qk_norm { &["attn_q_norm", "attn_k_norm"][..] } else { &[] });
-            names.extend(if self.gated_attention { &["attn_gate"][..] } else { &[] });
+            names.extend(if self.gate != Gate::None { &["attn_gate"][..] } else { &[] });
         }
         names.extend(if self.post_norm { &["post_attention_norm", "post_ffw_norm"][..] } else { &[] });
         names.iter().map(|n| format!("blk.{il}.{n}.weight")).collect()
@@ -262,6 +291,8 @@ pub struct DraftConfig {
     pub norm_eps: f32,
     pub attn: AttnShape,
     pub rope_base: f32,
+    /// How far back the drafter looks.
+    pub window: Option<usize>,
     /// Tokens per block, including the already verified anchor.
     pub block: usize,
     pub conv_kernel: usize,
@@ -290,6 +321,7 @@ impl DraftConfig {
                 head_dim: u("attention.key_length")?,
             },
             rope_base: g.f32("dflash.rope.freq_base")?,
+            window: u("attention.sliding_window").ok().filter(|&w| w > 0),
             block: u("block_size")?,
             conv_kernel: u("conv_kernel_size")?,
             conv_group: u("conv_group_size")?,
@@ -305,7 +337,6 @@ impl DraftConfig {
             mask_token: g.usize("tokenizer.ggml.mask_token_id")? as u32,
         };
         ensure!(cfg.attn.head_dim == 128 && target.attn.head_dim == 128, "drafting needs heads of 128 values");
-        ensure!(cfg.hidden == 2048, "KVLM's drafting kernels are built for a width of 2048, not {}", cfg.hidden);
         ensure!(cfg.hidden == target.hidden, "drafter width {} does not match the model", cfg.hidden);
         ensure!(cfg.target_layers.iter().all(|&l| l < target.layers.len()), "drafter wants layers the model lacks");
         ensure!((2..=32).contains(&cfg.block), "unsupported draft block size {}", cfg.block);

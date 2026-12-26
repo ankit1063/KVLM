@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(p) = a.get(2) {
         let d = Gguf::open(p)?;
         let dc = DraftConfig::from_gguf(&d, &c)?;
-        let l = reference::draft(&g, &d, &dc, &out.layer_inputs, top[0] as u32)?;
+        let l = reference::draft(&g, &c, &d, &dc, &out.layer_inputs, top[0] as u32)?;
         println!("draft after {:?}: {:?}", tok.decode(&[top[0] as u32]), tok.decode(&l.best_path()));
     }
     Ok(())

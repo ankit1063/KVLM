@@ -7,11 +7,13 @@
 use super::shader::Kernel;
 use super::weights::{self, Matrix, Stack};
 use super::{Buf, Gpu, MemKind};
-use crate::skim;
-use crate::config::{Activation, DraftConfig, LayerKind, ModelConfig, rope_freqs};
+use crate::{cpu, skim};
+use crate::config::{Activation, DraftConfig, Gate, LayerKind, ModelConfig, rope_freqs};
 use crate::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
+
+mod visit;
 
 /// Largest number of tokens in one prefill batch.
 pub const MAX_BATCH: usize = 256;
@@ -26,6 +28,8 @@ const CONV_SLOTS: usize = MAX_BATCH + 32;
 
 /// Positions the rotary table covers, less one batch.
 pub(crate) const CONTEXT_LIMIT: usize = 1280 * 256 - 256 * 256;
+/// Tokens that all layers read before the next ones follow, while layers visit the card.
+pub(crate) const VISIT_TOKENS: usize = 4096;
 /// Room for the sizes of all dispatches of the drafter.
 const MAX_DRAFT_STEPS: usize = 128;
 /// The longest context that attention_units.wgsl reads, because of its attention weights. Longer
@@ -50,7 +54,7 @@ const SPAN: usize = 64;
 const MIX_TILES: u32 = 2;
 const MIX_PIECES: u32 = 4;
 /// The shortest repeat worth copying from, with a drafter as the alternative and without one.
-const SHORTEST_COPY: u32 = 8;
+pub(crate) const SHORTEST_COPY: u32 = 8;
 pub(crate) const SHORTEST_COPY_ALONE: u32 = 3;
 /// Tokens per block, the last verified one included, for models without a drafter.
 const COPY_BLOCK: usize = TILE as usize;
@@ -395,6 +399,8 @@ struct Graph {
     /// Final norm, head and acceptance for one output row, and for a whole drafted block.
     head_one: Vec<Op>,
     head_block: Vec<Op>,
+    /// The same for every token of the batch.
+    head_all: Vec<Op>,
     accept_one: Vec<Op>,
     accept_block: Vec<Op>,
     sample_topk: Vec<Op>,
@@ -402,13 +408,23 @@ struct Graph {
     draft: Vec<Op>,
     /// Look for a draft to copy, then size the drafter's dispatches.
     copy: Vec<Op>,
+    /// A visiting layer with each of the `guests` caches.
+    visits: Vec<Vec<Op>>,
 }
 
 pub struct GpuModel {
     pub gpu: Arc<Gpu>,
     pub cfg: ModelConfig,
     kv: KvPrecision,
-    embed: Matrix,
+    /// The first layer in `layers`. Those before it run on the processor, see split.rs, and so do
+    /// the embeddings then.
+    first: usize,
+    visits: Option<visit::Visits>,
+    /// Caches for visiting layers: for all of the text, and for the sliding window.
+    guests: Vec<Result<Cache, Buf>>,
+    embed: Option<Matrix>,
+    /// Factors that bring every embedding to a root mean square of 1, for models that want it.
+    embed_norms: Option<Buf>,
     head: Matrix,
     out_norm: Buf,
     layers: Vec<LayerWeights>,
@@ -450,6 +466,8 @@ pub enum Pass {
     SpeculateSample,
     /// One decode step whose candidates are read by the CPU.
     DecodeSample,
+    /// Predict what follows each of `n` tokens, up to a drafted block, for the CPU to compare.
+    Verify { n: usize },
 }
 
 impl GpuModel {
@@ -460,7 +478,40 @@ impl GpuModel {
         kv: KvPrecision,
         progress: impl FnMut(f32),
     ) -> Result<Self> {
-        gpu.clone().fitting(|| Self::load_unchecked(gpu, g, draft, kv, progress))?
+        let first = Self::split(&gpu, g, draft)?;
+        gpu.clone().fitting(|| Self::load_unchecked(gpu, g, draft, kv, first, progress))?
+    }
+
+    /// How many of the first layers have to run on the processor, because not all fit on the card.
+    /// `KVLM_GPU_LAYERS` sets how many run on the card.
+    fn split(gpu: &Arc<Gpu>, g: &Gguf, draft: Option<&Gguf>) -> Result<usize> {
+        let cfg = ModelConfig::from_gguf(g)?;
+        let n = cfg.layers.len();
+        if let Some(wanted) = std::env::var("KVLM_GPU_LAYERS").ok().and_then(|n| n.parse::<usize>().ok()) {
+            return Ok(if wanted < n && cpu::layers::supported(g, &cfg) { n - wanted.max(1) } else { 0 });
+        }
+        let size = |g: &Gguf, part: &str| -> u64 {
+            let part = g.tensors.iter().filter(|(name, _)| name.starts_with(part));
+            part.map(|(_, t)| (t.rows * t.dtype.row_bytes(t.cols)) as u64).sum()
+        };
+        let drafter = draft.map_or(0, |d| size(d, ""));
+        let all = size(g, "") + drafter;
+        // Asking takes a moment, and small models always fit.
+        if all < 2 << 30 || all < gpu.free_memory()? || !cpu::layers::supported(g, &cfg) {
+            return Ok(0);
+        }
+        // Everything that is not a layer: scratch as in `load_unchecked`, caches, and room for the
+        // caches to grow.
+        let (b, h) = (MAX_BATCH as u64, cfg.hidden as u64);
+        let y = (cfg.attn.heads.max(cfg.attn.kv_heads) * cfg.attn.head_dim * 3).max(cfg.ffn * 2) as u64;
+        let scratch = b * (h * 8 + y * 4 + cfg.ffn as u64 * 3 + h * 5 * 2 + 20_000) + cfg.vocab as u64 * 16 * 5;
+        let long = VISIT_TOKENS as u64 * h * 4;
+        let fixed = size(g, cfg.head) + drafter + scratch + long + SPARE + (192 << 20);
+        let layer = size(g, "blk.0.").max(1);
+        let free = gpu.free_memory()?;
+        let fit = (free.saturating_sub(fixed) / layer) as usize;
+        ensure!(fit > 0, "this model leaves no room for a single layer on the {}", gpu.info.name);
+        Ok(n - fit.min(n))
     }
 
     fn load_unchecked(
@@ -468,6 +519,7 @@ impl GpuModel {
         g: &Gguf,
         draft: Option<&Gguf>,
         kv: KvPrecision,
+        first: usize,
         mut progress: impl FnMut(f32),
     ) -> Result<Self> {
         let cfg = ModelConfig::from_gguf(g)?;
@@ -479,10 +531,11 @@ impl GpuModel {
         let one = |n: String| weights::floats(&gpu, w, g, &[n]);
         let total = (cfg.layers.len() + 1 + if draft.is_some() { 6 } else { 0 }) as f32;
 
-        let embed = weights::stack(&gpu, w, g, &["token_embd.weight".into()])?.single()?;
+        let table = |name: &str| weights::stack(&gpu, w, g, &[name.into()])?.single();
+        let embed = (first == 0).then(|| table("token_embd.weight")).transpose()?;
         let head = match cfg.head {
-            "token_embd.weight" => embed.clone(),
-            own => weights::stack(&gpu, w, g, &[own.into()])?.single()?,
+            "token_embd.weight" if embed.is_some() => embed.clone().unwrap(),
+            own => table(own)?,
         };
         // Row `r` of a head's queries or keys, counted so that values `i` and `i + d / 2` belong
         // together in the rotary embedding.
@@ -493,7 +546,7 @@ impl GpuModel {
         };
         progress(1.0 / total);
         let mut layers = Vec::new();
-        for (il, &kind) in cfg.layers.iter().enumerate() {
+        for (il, &kind) in cfg.layers.iter().enumerate().skip(first) {
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             let (input, output, extra) = if kind == LayerKind::Conv {
                 // [width][tap] -> [tap][width], so one vec4 covers four channels.
@@ -507,7 +560,7 @@ impl GpuModel {
                 )
             } else {
                 let mut input = vec![n("attn_q"), n("attn_k"), n("attn_v")];
-                input.extend(cfg.gated_attention.then(|| n("attn_gate")));
+                input.extend((cfg.gate != Gate::None).then(|| n("attn_gate")));
                 let norms = [n("attn_q_norm"), n("attn_k_norm")];
                 (
                     weights::stack_ordered(&gpu, w, g, &input, paired)?,
@@ -583,7 +636,15 @@ impl GpuModel {
             peaks: sc("attention peaks", 0),
             rope: gpu.upload(MemKind::Scratch, "rotary table", bytemuck::cast_slice(&rope)),
         };
+        // `KVLM_VISITS=0` leaves long prompts to the processor, to compare.
+        let visits = (first > 0 && std::env::var("KVLM_VISITS").as_deref() != Ok("0") && Self::takes_visitors(&gpu, &layers)).then(|| Self::prepare_visits(&gpu, &cfg, &layers[0]));
+        let normed = cfg.embed_norm && first == 0;
+        let norms = || weights::row_scales(&gpu, w, g, "token_embd.weight", cfg.norm_eps);
         let mut m = Self {
+            first,
+            visits,
+            guests: vec![],
+            embed_norms: normed.then(norms).transpose()?,
             out_norm: weights::floats(&gpu, w, g, &["output_norm.weight".into()])?,
             gpu,
             cfg,
@@ -632,6 +693,7 @@ impl GpuModel {
     pub fn set_kv_precision(&mut self, kv: KvPrecision) -> Result<()> {
         self.graph = Graph::default();
         self.caches.clear();
+        self.guests.clear();
         self.draft_caches.clear();
         self.checkpoint.clear();
         self.early.clear();
@@ -694,7 +756,7 @@ impl GpuModel {
         let sliding_slots = self.cfg.sliding_window + MAX_BATCH;
         // Ask for all of it first, so that a failure changes nothing.
         let size = |slots: usize, kv_heads: usize| (slots * kv_heads * (k_words + v_words) * 4) as u64;
-        let caches = self.caches.iter().filter_map(|c| c.as_ref().ok()).chain(&self.draft_caches);
+        let caches = self.caches.iter().chain(&self.guests).filter_map(|c| c.as_ref().ok()).chain(&self.draft_caches);
         let old: u64 = caches.map(|c| c.k.size() + c.v.size()).sum::<u64>() + 2 * self.s.key_tiles.size();
         let new = |kind: LayerKind| match kind {
             LayerKind::Full => size(slots, kvh),
@@ -702,7 +764,9 @@ impl GpuModel {
             LayerKind::Conv => 0,
         };
         let mut need = self.layers.iter().map(|l| new(l.kind)).sum::<u64>() + size(slots, kvh) + SPARE;
-        need += self.draft.as_ref().map_or(0, |d| d.cfg.layers as u64 * size(slots, d.cfg.attn.kv_heads));
+        let guests = self.visits.is_some();
+        need += if guests { size(slots, kvh) + size(sliding_slots, kvh) } else { 0 };
+        need += self.draft.as_ref().map_or(0, |d| d.cfg.layers as u64 * size(d.slots(slots), d.cfg.attn.kv_heads));
         need += if gpu.wide_matrices { (cap.max(sliding_slots) * kvh * d * 4) as u64 } else { 0 };
         gpu.fitting(|| {
             const PART: u64 = 256 << 20;
@@ -723,9 +787,12 @@ impl GpuModel {
                 })
             });
             self.caches = new.collect::<Result<_>>()?;
+            if guests {
+                self.guests = vec![Ok(make(kvh, slots)?), Ok(make(kvh, sliding_slots)?)];
+            }
             if let Some(d) = &self.draft {
                 self.draft_caches =
-                    (0..d.cfg.layers).map(|_| make(d.cfg.attn.kv_heads, slots)).collect::<Result<_>>()?;
+                    (0..d.cfg.layers).map(|_| make(d.cfg.attn.kv_heads, d.slots(slots))).collect::<Result<_>>()?;
             }
         }
         if gpu.matrix_units {
@@ -759,8 +826,13 @@ impl GpuModel {
                 replace(c, kvh)?;
             }
         }
+        if let Some(Ok(c)) = self.guests.first_mut()
+            && c.slots < slots
+        {
+            replace(c, kvh)?;
+        }
         if let Some(d) = &self.draft {
-            for c in self.draft_caches.iter_mut().filter(|c| c.slots < slots) {
+            for c in self.draft_caches.iter_mut().filter(|c| c.slots < d.slots(slots)) {
                 replace(c, d.cfg.attn.kv_heads)?;
             }
         }
@@ -829,6 +901,11 @@ impl GpuModel {
         let layout = m.layout.defs();
         let weights = m.buffers();
         let mut bufs = [&weights[..], &[(3, x.0), (4, x.1), (5, y)]].concat();
+        // The very end of the model may shape the output.
+        let shaped = head.is_some() && (self.cfg.logit_scale != 1.0 || self.cfg.logit_cap > 0.0);
+        let cap = if self.cfg.logit_cap > 0.0 { self.cfg.logit_cap } else { 1e6 };
+        let shaping = [("SHAPED", shaped as u32), ("LOGIT_SCALE_F", self.cfg.logit_scale.to_bits()), ("LOGIT_CAP_F", cap.to_bits())];
+        let layout: Vec<_> = layout.into_iter().chain(shaping.into_iter().filter(|_| shaped)).collect();
         if let Some(seen) = head {
             bufs.extend([(7, &self.s.state), (8, seen), (9, &self.s.best)]);
         }
@@ -909,6 +986,7 @@ impl GpuModel {
             ("LAST", 0),
             ("CHUNKS", self.cfg.hidden.div_ceil(2048) as u32),
             ("EPS_F", eps.to_bits()),
+            ("POST_EPS_F", self.cfg.post_norm_eps.to_bits()),
         ];
         let mut bufs = vec![(1, h), (2, &s.xq), (3, &s.xs), (4, pre)];
         if y.is_some() {
@@ -1008,7 +1086,7 @@ impl GpuModel {
                     &kv[..],
                     &[
                         scale,
-                        ("GATE", gate.is_some() as u32),
+                        ("GATE", gate.map_or(0, |_| if self.cfg.gate == Gate::Value { 2 } else { 1 })),
                         ("CAUSAL", (block == 0) as u32),
                         ("BLOCK", block),
                         ("COMBINE", combine as u32),
@@ -1090,6 +1168,54 @@ impl GpuModel {
     }
 
     /// (Re)build every op list. Runs at load and whenever the caches are reallocated.
+    /// One layer, from its normalised input to the raw output of its feed-forward part. Also returns
+    /// how many of the ops are needed when only its cache matters.
+    fn layer(&self, l: &LayerWeights, kind: LayerKind, cache: &Result<Cache, Buf>, section: u32) -> (Vec<Op>, usize) {
+        let (s, c) = (&self.s, &self.cfg);
+        let hidden = c.hidden as u32;
+        let x = (&s.xq, &s.xs);
+        let hb = self.x_stride();
+        let y_stride = l.input.rows;
+        let mut out_stride = hb;
+        let mut ops = self.products("in proj", &l.input, x, hb);
+        let lasting;
+        match cache {
+            Err(ring) => {
+                let kernel = l.extra.as_ref().expect("a convolution has a kernel");
+                ops.push(Op {
+                    label: "conv",
+                    dims: Dims::TokensBy(1),
+                    scan: None,
+                    shapes: single(self.stage(
+                        Kernel::Conv,
+                        &[("TAPS", c.conv_kernel as u32)],
+                        &[hidden, y_stride, hb, CONV_SLOTS as u32],
+                        &[(1, &s.y), (2, &s.xq), (3, &s.xs), (4, ring), (5, kernel), (6, &s.state)],
+                    )),
+                });
+                lasting = ops.len();
+            }
+            Ok(cache) => {
+                let (h, kvh) = (c.attn.heads as u32, c.attn.kv_heads as u32);
+                let full = kind == LayerKind::Full;
+                let window = if full { u32::MAX } else { c.sliding_window as u32 };
+                let at = (y_stride, l.input.starts[1], l.input.starts[2]);
+                ops.push(self.heads(cache, l.extra.as_ref(), h, kvh, at, !full as u32, c.norm_eps, section));
+                lasting = ops.len();
+                let gate = l.input.starts.get(3).map(|&gate| (y_stride, gate));
+                out_stride = h * c.attn.head_dim as u32 / 32;
+                ops.push(self.attention(cache, h, kvh, window, gate, 0, section));
+            }
+        }
+        ops.extend(self.products("out proj", &l.output, x, out_stride));
+        let post = Some((l.output.rows, l.post_attn.as_ref()));
+        ops.push(self.norm(post, &s.h, &l.ffn_norm, None, c.norm_eps));
+        ops.extend(self.products("ffn up", &l.gate_up, x, hb));
+        ops.push(self.swiglu(c.ffn, c.activation, l.gate_up.rows, l.gate_up.starts[1]));
+        ops.extend(self.products("ffn down", &l.down, x, (c.ffn as u32 / 32).next_multiple_of(64)));
+        (ops, lasting)
+    }
+
     fn build(&mut self) {
         let mut g = Graph::default();
         let (s, c) = (&self.s, &self.cfg);
@@ -1100,68 +1226,45 @@ impl GpuModel {
         let ffn_blocks = |ffn: usize| (ffn as u32 / 32).next_multiple_of(64);
 
         // --- target -------------------------------------------------------------------
-        let embed = |draft: Option<u32>| Op {
+        // While split, the processor writes the embeddings into `h`.
+        let embed = |draft: Option<u32>| self.embed.as_ref().map(|table| Op {
             label: "embed",
-            dims: Dims::TokensBy(self.embed.blocks.div_ceil(64)),
+            dims: Dims::TokensBy(table.blocks.div_ceil(64)),
             scan: None,
             shapes: single(self.stage(
                 Kernel::Embed,
                 &[
-                    &[("DRAFT", draft.is_some() as u32), ("EMBED_SCALE_F", c.embed_scale.to_bits())][..],
-                    &self.embed.layout.defs(),
+                    &[
+                        ("DRAFT", draft.is_some() as u32),
+                        ("EMBED_SCALE_F", c.embed_scale.to_bits()),
+                        ("NORMED", (draft.is_none() && c.embed_norm) as u32),
+                    ][..],
+                    &table.layout.defs(),
                 ]
                 .concat(),
-                &[self.embed.blocks, draft.unwrap_or(0), 0, 0],
-                &[&self.embed.buffers()[..], &[(4, &s.state), (5, &s.h)]].concat(),
+                &[table.blocks, draft.unwrap_or(0), 0, 0],
+                &[
+                    &table.buffers()[..],
+                    &self.embed_norms.iter().filter(|_| draft.is_none()).map(|b| (3, b)).collect::<Vec<_>>(),
+                    &[(4, &s.state), (5, &s.h)],
+                ]
+                .concat(),
             )),
-        };
+        });
         let starts = self.sections();
-        g.target.push(embed(None));
+        g.target.extend(embed(None));
         g.target.push(self.norm(None, &s.h, &self.layers[0].attn_norm, None, c.norm_eps));
-        for (il, l) in self.layers.iter().enumerate() {
+        for (i, l) in self.layers.iter().enumerate() {
+            let il = self.first + i;
             if starts.contains(&il) {
                 g.sections.push((g.target.len(), self.norm(None, &s.h, &l.attn_norm, None, c.norm_eps)));
             }
             let section = g.sections.len() as u32;
-            let y_stride = l.input.rows;
-            let mut out_stride = hb;
-            g.target.extend(self.products("in proj", &l.input, x, hb));
-            match &self.caches[il] {
-                Err(ring) => {
-                    let kernel = l.extra.as_ref().expect("a convolution has a kernel");
-                    g.target.push(Op {
-                        label: "conv",
-                        dims: Dims::TokensBy(1),
-                        scan: None,
-                        shapes: single(self.stage(
-                            Kernel::Conv,
-                            &[("TAPS", c.conv_kernel as u32)],
-                            &[hidden, y_stride, hb, CONV_SLOTS as u32],
-                            &[(1, &s.y), (2, &s.xq), (3, &s.xs), (4, ring), (5, kernel), (6, &s.state)],
-                        )),
-                    });
-                    g.lasting = g.target.len();
-                }
-                Ok(cache) => {
-                    let (h, kvh) = (c.attn.heads as u32, c.attn.kv_heads as u32);
-                    let full = l.kind == LayerKind::Full;
-                    let window = if full { u32::MAX } else { c.sliding_window as u32 };
-                    let at = (y_stride, l.input.starts[1], l.input.starts[2]);
-                    g.target.push(self.heads(cache, l.extra.as_ref(), h, kvh, at, !full as u32, c.norm_eps, section));
-                    g.lasting = g.target.len();
-                    let gate = l.input.starts.get(3).map(|&gate| (y_stride, gate));
-                    out_stride = h * c.attn.head_dim as u32 / 32;
-                    g.target.push(self.attention(cache, h, kvh, window, gate, 0, section));
-                }
-            }
-            g.target.extend(self.products("out proj", &l.output, x, out_stride));
-            let post = Some((l.output.rows, l.post_attn.as_ref()));
-            g.target.push(self.norm(post, &s.h, &l.ffn_norm, None, c.norm_eps));
-            g.target.extend(self.products("ffn up", &l.gate_up, x, hb));
-            g.target.push(self.swiglu(c.ffn, c.activation, l.gate_up.rows, l.gate_up.starts[1]));
-            g.target.extend(self.products("ffn down", &l.down, x, ffn_blocks(c.ffn)));
+            let (ops, lasting) = self.layer(l, l.kind, &self.caches[i], section);
+            g.lasting = g.target.len() + lasting;
+            g.target.extend(ops);
             // The last layer's update is fused with the output norm, which lives in the head lists.
-            if let Some(next) = self.layers.get(il + 1) {
+            if let Some(next) = self.layers.get(i + 1) {
                 let post = Some((l.down.rows, l.post_ffn.as_ref()));
                 g.target.push(self.norm(post, &s.h, &next.attn_norm, None, c.norm_eps));
                 if let Some(d) = &self.draft
@@ -1169,12 +1272,12 @@ impl GpuModel {
                 {
                     let op = Op {
                         label: "capture",
-                        dims: Dims::TokensBy(1),
+                        dims: Dims::TokensBy(hidden.div_ceil(2048)),
                         scan: None,
                         shapes: single(self.stage(
                             Kernel::Capture,
                             &[],
-                            &[hidden, slot as u32 * hb, d.fc.blocks, 0],
+                            &[hidden, slot as u32 * hidden / 32, d.fc.blocks, 0],
                             &[(1, &s.h), (2, &d.feat_q), (3, &d.feat_s)],
                         )),
                     };
@@ -1185,9 +1288,10 @@ impl GpuModel {
 
         // --- output rows --------------------------------------------------------------
         let last = self.layers.last().expect("the model has layers");
+        // No `rows` means all of the batch.
         let final_norm = |rows: u32| Op {
             label: "out norm",
-            dims: Dims::Fixed(rows),
+            dims: if rows > 0 { Dims::Fixed(rows) } else { Dims::TokensBy(1) },
             scan: None,
             shapes: single(self.stage(
                 Kernel::Norm,
@@ -1198,6 +1302,7 @@ impl GpuModel {
                     ("LAST", 1),
                     ("CHUNKS", hidden.div_ceil(2048)),
                     ("EPS_F", c.norm_eps.to_bits()),
+                    ("POST_EPS_F", c.post_norm_eps.to_bits()),
                 ],
                 &[hidden, last.down.rows, hb, rows],
                 &[
@@ -1239,6 +1344,7 @@ impl GpuModel {
         let block = self.block() as u32;
         g.head_block = vec![final_norm(block), head(&s.seen)];
         g.accept_block = vec![accept(block)];
+        g.head_all = vec![final_norm(0), head(&s.seen)];
         let alone = self.draft.is_none();
         let shortest = if alone { SHORTEST_COPY_ALONE } else { SHORTEST_COPY };
         let copy = |search: u32, bufs: &[(u32, &Buf)]| {
@@ -1280,13 +1386,13 @@ impl GpuModel {
                     scan: None,
                     shapes: single(self.stage(
                         Kernel::DynConv,
-                        &[("SIDE", side), ("EPS_F", eps.to_bits())],
-                        &[hidden, hidden, hb, 512],
+                        &[("SIDE", side), ("EPS_F", eps.to_bits()), ("CHUNKS", hidden.div_ceil(2048))],
+                        &[hidden, hidden, hb, d.layers[0].attn_conv.groups * 32],
                         &bufs,
                     )),
                 }
             };
-            g.draft.push(embed(Some(d.cfg.mask_token)));
+            g.draft.extend(embed(Some(d.cfg.mask_token)));
             g.draft.push(self.norm(None, &s.h, &d.layers[0].attn_norm, Some(&d.xf), eps));
             for (il, (l, cache)) in d.layers.iter().zip(&self.draft_caches).enumerate() {
                 let dynamic = |m| self.matmul("draft dyn", m, all(m), x, hb, &d.dynamic, None);
@@ -1295,7 +1401,7 @@ impl GpuModel {
                 g.draft.push(self.matmul("draft qkv", &l.qkv, all(&l.qkv), x, hb, &s.y, None));
                 let at = (l.qkv.groups * 32, h * 128, (h + kvh) * 128);
                 g.draft.push(self.heads(cache, Some(&l.qk_norm), h, kvh, at, 2, eps, 0));
-                g.draft.push(self.attention(cache, h, kvh, u32::MAX, None, block, 0));
+                g.draft.push(self.attention(cache, h, kvh, d.cfg.window.map_or(u32::MAX, |w| w as u32), None, block, 0));
                 g.draft.push(self.matmul("draft out", &l.output, all(&l.output), x, hb, &s.y, None));
                 g.draft.push(conv(1, &l.attn_base, Some(&l.ffn_norm)));
                 g.draft.push(dynamic(&l.ffn_conv));
@@ -1332,6 +1438,8 @@ impl GpuModel {
                 )),
             });
         }
+        let kinds = [LayerKind::Full, LayerKind::Sliding];
+        g.visits = self.guests.iter().zip(kinds).map(|(c, kind)| self.visit_ops(kind, c)).collect();
         self.graph = g;
     }
 
@@ -1386,6 +1494,13 @@ impl GpuModel {
                 add(&mut seq, if what == Pass::Decode { &g.accept_one } else { &g.sample_topk }, 1);
             }
             Pass::Draft => add(&mut seq, &g.draft, block),
+            Pass::Verify { n } => {
+                let n = n as u32;
+                target(g, &mut seq, n, g.target.len());
+                add(&mut seq, &g.head_all, n);
+                add(&mut seq, &g.inject, n);
+                add(&mut seq, &g.sample_topk, n);
+            }
             Pass::Speculate | Pass::SpeculateSample => {
                 if !self.copying {
                     add(&mut seq, &g.draft, block);
@@ -1498,6 +1613,9 @@ impl GpuModel {
 
     /// The first layers of the sections after the first one. See skim.rs.
     fn sections(&self) -> Vec<usize> {
+        if self.first > 0 {
+            return vec![];
+        }
         skim::STEPS.iter().map(|s| (self.layers.len() as f32 * s.depth).round() as usize).collect()
     }
 
@@ -1508,7 +1626,7 @@ impl GpuModel {
     /// Whether prompts can be skimmed. Layers with a rolling state would lose the thread, and the
     /// drafter needs what all layers make of every token.
     pub fn can_skim(&self) -> bool {
-        self.draft.is_none() && !self.rolls() && self.sections()[0] > 0 && self.gpu.wide_matrices == self.gpu.matrix_units
+        self.draft.is_none() && !self.rolls() && self.sections().first().is_some_and(|&s| s > 0) && self.gpu.wide_matrices == self.gpu.matrix_units
     }
 
     /// After section `index` has read `n` tokens, the last ones in a batch of `batch`: which of
@@ -1550,6 +1668,39 @@ impl GpuModel {
     pub(crate) fn steps(&self) -> &Buf {
         &self.s.steps
     }
+    /// Layers that run on the processor.
+    pub fn first_layer(&self) -> usize {
+        self.first
+    }
+
+    /// Set the residuals of the batch, where the layers here start.
+    pub(crate) fn write_residuals(&self, h: &[f32]) {
+        self.gpu.queue.write_buffer(self.s.h.raw(), 0, bytemuck::cast_slice(h));
+    }
+
+    /// Set what the drafter gets to see of the batch: rows of [`Self::feature_blocks`] times 32
+    /// values, and their scales. The layers here fill in their own part.
+    pub(crate) fn write_features(&self, values: &[u8], scales: &[f32]) {
+        if let Some(d) = &self.draft {
+            self.gpu.queue.write_buffer(d.feat_q.raw(), 0, values);
+            self.gpu.queue.write_buffer(d.feat_s.raw(), 0, bytemuck::cast_slice(scales));
+        }
+    }
+
+    pub(crate) fn feature_blocks(&self) -> usize {
+        self.draft.as_ref().map_or(0, |d| d.fc.blocks as usize)
+    }
+
+    pub(crate) fn draft_config(&self) -> Option<&DraftConfig> {
+        self.draft.as_ref().map(|d| &d.cfg)
+    }
+
+    /// The drafted tokens, after the one they follow.
+    pub fn read_draft(&self) -> Result<Vec<u32>> {
+        let raw = self.read(self.s.state.raw(), 32, self.block() as u64 * 4)?;
+        Ok(bytemuck::cast_slice(&raw).to_vec())
+    }
+
     /// Raw logits of the first output row.
     pub fn read_logits(&self) -> Result<Vec<f32>> {
         let raw = self.read(self.s.logits.raw(), 0, self.cfg.vocab as u64 * 4)?;
@@ -1566,12 +1717,17 @@ impl GpuModel {
                 Ok(c) if l.kind == LayerKind::Sliding => vec![&c.k, &c.v],
                 Ok(_) => vec![],
             })
+            .chain(self.draft_caches.iter().filter(|_| self.drafter_rolls()).flat_map(|c| [&c.k, &c.v]))
             .collect()
+    }
+
+    fn drafter_rolls(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.cfg.window.is_some())
     }
 
     /// Whether a rejected or edited text needs a checkpoint to go back far.
     pub fn rolls(&self) -> bool {
-        self.layers.iter().any(|l| l.kind != LayerKind::Full)
+        self.layers.iter().any(|l| l.kind != LayerKind::Full) || self.drafter_rolls()
     }
 
     /// Remember the rolling state, so a later turn can continue from this position.
@@ -1615,7 +1771,8 @@ impl GpuModel {
     /// `n` tokens take in each.
     fn positions(&self, n: usize) -> Vec<(&Buf, u64)> {
         let full = self.layers.iter().zip(&self.caches).filter(|(l, _)| l.kind == LayerKind::Full);
-        let caches = full.filter_map(|(_, c)| c.as_ref().ok()).chain(&self.draft_caches);
+        let drafter = self.draft_caches.iter().filter(|_| !self.drafter_rolls());
+        let caches = full.filter_map(|(_, c)| c.as_ref().ok()).chain(drafter);
         caches.flat_map(|c| [&c.k, &c.v].map(|b| (b, b.size() / c.slots as u64 * n as u64))).collect()
     }
 
@@ -1769,6 +1926,11 @@ impl Profiler {
 }
 
 impl DraftWeights {
+    /// Slots of its caches when those of the model have `slots`: the window and one full batch.
+    fn slots(&self, slots: usize) -> usize {
+        self.cfg.window.map_or(slots, |w| slots.min(w + self.cfg.block + MAX_BATCH))
+    }
+
     fn load(gpu: &Arc<Gpu>, g: &Gguf, target: &ModelConfig) -> Result<Self> {
         let cfg = DraftConfig::from_gguf(g, target)?;
         ensure!(
@@ -1808,7 +1970,7 @@ impl DraftWeights {
             feat_q: sc("features", MAX_BATCH * fc.blocks as usize * 32),
             feat_s: sc("feature scales", MAX_BATCH * fc.blocks as usize * 4),
             xf: sc("draft input", block * cfg.hidden * 4),
-            dynamic: sc("conv weights", block * 512 * 4),
+            dynamic: sc("conv weights", block * layers[0].attn_conv.groups as usize * 32 * 4),
             sel_gate: sc("selector gate", block * 256 * 4),
             score: sc("pair scores", block * 256 * 4),
             fc,

@@ -36,13 +36,15 @@ fn main() -> anyhow::Result<()> {
     for kv in [KvPrecision::F16, KvPrecision::Q8, KvPrecision::Mixed, KvPrecision::Q4] {
         let mut e = load(kv)?;
         let mut same = 0;
+        // Large models take long.
+        let most = if e.model().first_layer() > 0 { 60 } else { 250 };
         let (mut tok, mut sec, mut rounds, mut acc) = (0, 0.0, 0, 0);
         for p in &prompts {
             let ids = build_prompt(&e.tokenizer, &[Message::new(Role::User, p.as_str())], true)?;
             e.reset();
-            let (plain, _) = run(&mut e, &ids, Speculation::Off, 250)?;
+            let (plain, _) = run(&mut e, &ids, Speculation::Off, most)?;
             e.reset();
-            let (spec, s) = run(&mut e, &ids, Speculation::Always, 250)?;
+            let (spec, s) = run(&mut e, &ids, Speculation::Always, most)?;
             let agree = plain.iter().zip(&spec).take_while(|(a, b)| a == b).count();
             if plain == spec { same += 1 } else { println!("  {kv:?} differs after {agree} of {} tokens: {:.40}", plain.len(), p); }
             tok += s.generated; sec += s.decode_seconds; rounds += s.rounds; acc += s.accepted;
@@ -62,6 +64,9 @@ fn main() -> anyhow::Result<()> {
         println!("{kv:?}: {same}/{} prompts identical with speculation, {:.0} tok/s, {:.2} tokens per round, KV {} MB",
             prompts.len(), tok as f64 / sec, 1.0 + acc as f64 / rounds.max(1) as f64, e.gpu().memory().kv_cache >> 20);
 
+        if e.model().first_layer() > 0 {
+            continue; // Scoring talks to the card alone.
+        }
         // Quality: next-token loss on the document, and KL divergence from the f16 cache.
         let ids: Vec<u32> = e.tokenizer.encode(&text, false).into_iter().take(1400).collect();
         let m = e.model();

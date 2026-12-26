@@ -12,6 +12,7 @@ const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{
 const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const O200K: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// The pattern for a `tokenizer.ggml.pre`, and whether a word that is a token as a whole skips
 /// the merges (`ignore_merges` in Hugging Face terms).
@@ -19,6 +20,7 @@ fn word_pattern(pre: &str) -> Option<(&'static str, bool)> {
     Some(match pre {
         "lfm2" | "llama3" | "llama-v3" | "llama-bpe" => (LLAMA3, true),
         "tekken" => (TEKKEN, true),
+        "inkling2" => (O200K, true),
         "qwen2" | "deepseek-r1-qwen" => (QWEN2, false),
         "qwen35" => (QWEN35, false),
         _ => return None,
@@ -335,6 +337,52 @@ impl Tokenizer {
     pub fn decode(&self, ids: &[u32]) -> String {
         let bytes: Vec<u8> = ids.iter().flat_map(|&i| self.piece(i)).copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Turns the tokens of a reply into text.
+///
+/// Muse Glimmer addresses its messages: `to=self` is reasoning, `to=user` the answer. The headers
+/// between them become the `<think>` tags that all other models use.
+pub struct Reader {
+    tok: std::sync::Arc<Tokenizer>,
+    decoder: StreamDecoder,
+    /// Tokens that start and end a header, for such models.
+    header: Option<(u32, u32)>,
+    /// The header so far, while inside of one.
+    open: Option<String>,
+    thinking: bool,
+}
+
+impl Reader {
+    /// `thinking` tells whether the prompt left the reasoning open.
+    pub fn new(tok: std::sync::Arc<Tokenizer>, thinking: bool) -> Self {
+        let addressed = tok.format == Some(ChatFormat::Muse);
+        let header = addressed.then(|| Some((tok.special("<|start|>")?, tok.special("<|message|>")?))).flatten();
+        Self { tok, decoder: StreamDecoder::default(), header, open: None, thinking }
+    }
+
+    pub fn push(&mut self, id: u32) -> String {
+        if let Some((start, end)) = self.header {
+            if id == start {
+                self.open = Some(String::new());
+                return String::new();
+            }
+            if let Some(header) = self.open.as_mut().filter(|_| id != end) {
+                *header += &String::from_utf8_lossy(self.tok.piece(id));
+                return String::new();
+            }
+            if let Some(header) = self.open.take() {
+                let thinking = header.trim_end().ends_with("to=self");
+                let before = std::mem::replace(&mut self.thinking, thinking);
+                return match (before, thinking) {
+                    (true, false) => "</think>".into(),
+                    (false, true) => "<think>".into(),
+                    _ => "\n\n".into(),
+                };
+            }
+        }
+        self.decoder.push(self.tok.piece(id))
     }
 }
 

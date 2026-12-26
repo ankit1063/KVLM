@@ -3,7 +3,7 @@
 //! This is the correctness oracle: no cache, no quantised arithmetic, one function per
 //! equation. The GPU kernels are tested against it. It is far too slow for chatting.
 
-use crate::config::{Activation, AttnShape, DraftConfig, LayerKind, ModelConfig, rope_freqs};
+use crate::config::{Activation, AttnShape, DraftConfig, Gate, LayerKind, ModelConfig, rope_freqs};
 use crate::gguf::{Gguf, dequantize};
 use anyhow::Result;
 use rayon::prelude::*;
@@ -152,6 +152,9 @@ pub fn forward(g: &Gguf, c: &ModelConfig, tokens: &[u32]) -> Result<TargetOutput
     let d = c.attn.head_dim;
     let mut h = embed(g, tokens)?;
     h.d.iter_mut().for_each(|v| *v *= c.embed_scale);
+    if c.embed_norm {
+        rms_norm(&mut h, &vec![1.0; c.hidden], c.norm_eps);
+    }
     let mut layer_inputs = Vec::new();
     for (il, kind) in c.layers.iter().enumerate() {
         layer_inputs.push(h.clone());
@@ -172,27 +175,35 @@ pub fn forward(g: &Gguf, c: &ModelConfig, tokens: &[u32]) -> Result<TargetOutput
             rope(&mut q, d, &pos, freqs, c.rope_neighbours);
             rope(&mut k, d, &pos, freqs, c.rope_neighbours);
             let mut a = attention(c.attn, &q, &k, &v, |t, p| p <= t && t - p < window);
-            if c.gated_attention {
+            if c.gate != Gate::None {
                 let gate = matmul(g, &format!("{p}.attn_gate.weight"), &x)?;
-                for (o, g) in a.d.chunks_exact_mut(d).zip(&gate.d) {
+                for (o, g) in a.d.chunks_exact_mut(if c.gate == Gate::Head { d } else { 1 }).zip(&gate.d) {
                     o.iter_mut().for_each(|v| *v /= 1.0 + (-g).exp());
                 }
             }
             matmul(g, &format!("{p}.attn_output.weight"), &a)?
         };
         if c.post_norm {
-            rms_norm(&mut y, &g.tensor_f32(&format!("{p}.post_attention_norm.weight"))?, c.norm_eps);
+            rms_norm(&mut y, &g.tensor_f32(&format!("{p}.post_attention_norm.weight"))?, c.post_norm_eps);
         }
         h = h.add(&y);
         let x = normed(g, &format!("{p}.ffn_norm.weight"), &h, c.norm_eps)?;
         let mut y = swiglu(g, &p, &x, c.activation)?;
         if c.post_norm {
-            rms_norm(&mut y, &g.tensor_f32(&format!("{p}.post_ffw_norm.weight"))?, c.norm_eps);
+            rms_norm(&mut y, &g.tensor_f32(&format!("{p}.post_ffw_norm.weight"))?, c.post_norm_eps);
         }
         h = h.add(&y);
     }
     let h = normed(g, "output_norm.weight", &h, c.norm_eps)?;
-    Ok(TargetOutput { logits: matmul(g, c.head, &h)?, layer_inputs })
+    let mut logits = matmul(g, c.head, &h)?;
+    logits.d.iter_mut().for_each(|v| *v = shape_logit(c, *v));
+    Ok(TargetOutput { logits, layer_inputs })
+}
+
+/// What some models do to their output at the very end.
+fn shape_logit(c: &ModelConfig, v: f32) -> f32 {
+    let v = v * c.logit_scale;
+    if c.logit_cap > 0.0 { (v / c.logit_cap).tanh() * c.logit_cap } else { v }
 }
 
 /// `y = out(C * conv(B * x))`, a gated causal depthwise convolution.
@@ -259,7 +270,7 @@ fn dynamic_conv(c: &DraftConfig, x: &Mat, dynamic: &Mat, base: &[f32], side: usi
 }
 
 /// Draft one block after `context` verified tokens whose layer inputs are `layer_inputs`.
-pub fn draft(target: &Gguf, g: &Gguf, c: &DraftConfig, layer_inputs: &[Mat], anchor: u32) -> Result<Lattice> {
+pub fn draft(target: &Gguf, t: &ModelConfig, g: &Gguf, c: &DraftConfig, layer_inputs: &[Mat], anchor: u32) -> Result<Lattice> {
     let n_ctx = layer_inputs[0].rows();
     let d = c.attn.head_dim;
     // Fuse the target's hidden states into one conditioning vector per context token.
@@ -304,7 +315,8 @@ pub fn draft(target: &Gguf, g: &Gguf, c: &DraftConfig, layer_inputs: &[Mat], anc
         h = h.add(&dynamic_conv(c, &y, &dynamic, &base, 1));
     }
     let h = normed(g, "output_norm.weight", &h, c.norm_eps)?;
-    let logits = matmul(target, "token_embd.weight", &h)?;
+    let mut logits = matmul(target, t.head, &h)?;
+    logits.d.iter_mut().for_each(|v| *v = shape_logit(t, *v));
     let gate = matmul(g, "selector_hidden.weight", &h)?;
 
     // Score every (previous candidate, candidate) pair with the low-rank selector.

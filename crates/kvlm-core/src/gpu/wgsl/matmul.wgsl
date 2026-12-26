@@ -25,6 +25,11 @@ fn dot4(a: vec4<u32>, b: vec4<u32>) -> i32 {
     return dot4I8Packed(a.x, b.x) + dot4I8Packed(a.y, b.y) + dot4I8Packed(a.z, b.z) + dot4I8Packed(a.w, b.w);
 }
 
+//#if SHAPED
+// What some models do to their output: a factor, then a tanh that flattens it.
+fn shape_logits(v: vec4<f32>) -> vec4<f32> { return tanh(v * (LOGIT_SCALE / LOGIT_CAP)) * LOGIT_CAP; }
+//#endif
+
 @compute @workgroup_size(32 * PARTS)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let row = li & 31u;
@@ -75,6 +80,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             let t = t0 + i % TT;
             var sum = 0.0;
             for (var k = 0u; k < PARTS; k++) { sum += part_sums[(k * 32u + row) * TT * GROUPS + i]; }
+//#if SHAPED
+            sum = shape_logits(vec4<f32>(sum)).x;
+//#endif
 //#if HEAD
             if (((seen[g] >> row) & 1u) == 1u) {
                 sum = select(sum * st.penalty, sum / st.penalty, sum > 0.0);

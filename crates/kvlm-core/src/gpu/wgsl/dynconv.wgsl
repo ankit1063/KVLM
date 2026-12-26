@@ -31,23 +31,43 @@ fn conv(t: u32, i: u32) -> vec4<f32> {
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    var a = conv(wg.x, li * 2u);
-    var b = conv(wg.x, li * 2u + 1u);
+    // Each lane owns eight values of every 2048. Past the end of the width they stay zero.
+    var a: array<vec4<f32>, CHUNKS>;
+    var b: array<vec4<f32>, CHUNKS>;
+    for (var c = 0u; c < CHUNKS; c++) {
+        let i = c * 512u + li * 2u;
+        if (i * 4u < p.width) {
+            a[c] = conv(wg.x, i);
+            b[c] = conv(wg.x, i + 1u);
+        }
+    }
 //#if SIDE == 1
-    let i = wg.x * (p.width / 4u) + li * 2u;
-    a += h[i];
-    b += h[i + 1u];
-    h[i] = a;
-    h[i + 1u] = b;
-    sums[li] = dot(a, a) + dot(b, b);
+    let row = wg.x * (p.width / 4u);
+    var sum = 0.0;
+    for (var c = 0u; c < CHUNKS; c++) {
+        let i = c * 512u + li * 2u;
+        if (i * 4u < p.width) {
+            a[c] += h[row + i];
+            b[c] += h[row + i + 1u];
+            h[row + i] = a[c];
+            h[row + i + 1u] = b[c];
+            sum += dot(a[c], a[c]) + dot(b[c], b[c]);
+        }
+    }
+    sums[li] = sum;
     workgroupBarrier();
     var s = 0.0;
     for (var k = 0u; k < 256u; k++) { s += sums[k]; }
     let r = inverseSqrt(s / f32(p.width) + EPS);
-    a *= r * pre[li * 2u];
-    b *= r * pre[li * 2u + 1u];
-    xf[i] = a;
-    xf[i + 1u] = b;
+    for (var c = 0u; c < CHUNKS; c++) {
+        let i = c * 512u + li * 2u;
+        if (i * 4u < p.width) {
+            a[c] *= r * pre[i];
+            b[c] *= r * pre[i + 1u];
+            xf[row + i] = a[c];
+            xf[row + i + 1u] = b[c];
+        }
+    }
 //#endif
-    quantize8(li, wg.x * p.x_stride, a, b);
+    for (var c = 0u; c < CHUNKS; c++) { quantize8(li, wg.x * p.x_stride + c * 64u, a[c], b[c]); }
 }

@@ -3,8 +3,9 @@
 use crate::config::ModelConfig;
 use crate::gguf::Gguf;
 use crate::prompts::{Store, WORTHWHILE};
-use crate::gpu::{Gpu, GpuModel, KvPrecision, MAX_BATCH, MemoryUse, OUT_RING, Pass, SHORTEST_COPY_ALONE, StateHead};
+use crate::gpu::{Gpu, GpuModel, KvPrecision, MAX_BATCH, MemoryUse, OUT_RING, Pass, SHORTEST_COPY, SHORTEST_COPY_ALONE, StateHead};
 use crate::skim;
+use crate::split::Split;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::Tokenizer;
 use anyhow::{Result, ensure};
@@ -129,6 +130,8 @@ pub enum Event<'a> {
 pub struct Engine {
     pub tokenizer: Arc<Tokenizer>,
     model: GpuModel,
+    /// The layers that did not fit on the graphics card.
+    split: Option<Split>,
     /// Tokens whose cache entries are valid, and the furthest position ever written.
     cached: Vec<u32>,
     written: usize,
@@ -149,13 +152,20 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn load(opt: &EngineOptions, progress: impl FnMut(f32)) -> Result<Self> {
+    pub fn load(opt: &EngineOptions, mut progress: impl FnMut(f32)) -> Result<Self> {
         let g = Gguf::open(&opt.model)?;
         let d = opt.draft.as_ref().map(Gguf::open).transpose()?;
         let tokenizer = Arc::new(Tokenizer::from_gguf(&g)?);
         let gpu = Gpu::new(opt.device)?;
-        let model = GpuModel::load(gpu, &g, d.as_ref(), opt.kv, progress)?;
+        let model = GpuModel::load(gpu, &g, d.as_ref(), opt.kv, &mut progress)?;
         model.gpu.wait()?;
+        let split = match model.first_layer() {
+            0 => None,
+            n => Some(Split::load(g, &model, |il| progress(il as f32 / n as f32))?),
+        };
+        if split.is_some() {
+            progress(1.0);
+        }
         Ok(Self {
             tokenizer,
             model,
@@ -166,7 +176,8 @@ impl Engine {
             ahead: 0,
             skimmed: 0,
             // Without a usable folder the engine works as before.
-            saved: opt.prompts.as_ref().and_then(|dir| Store::open(dir, opt).ok()),
+            saved: opt.prompts.as_ref().filter(|_| split.is_none()).and_then(|dir| Store::open(dir, opt).ok()),
+            split,
             options: opt.clone(),
             readbacks: vec![],
             cost_plain: 0.0,
@@ -211,6 +222,19 @@ impl Engine {
     /// Make room for a text. If it does not fit in the GPU's memory with the default cache format,
     /// go on with a smaller one, which costs a little quality.
     fn make_room(&mut self, tokens: usize) -> Result<()> {
+        self.make_room_on_card(tokens)?;
+        self.follow();
+        Ok(())
+    }
+
+    /// Give the processor's layers as much room as those on the card have.
+    fn follow(&mut self) {
+        if let Some(s) = &mut self.split {
+            s.reserve(self.model.capacity() + 64);
+        }
+    }
+
+    fn make_room_on_card(&mut self, tokens: usize) -> Result<()> {
         let least = tokens + self.model.block();
         // Rather with some room for the reply.
         let tokens = (least + REPLY).min(self.context_limit()).max(least);
@@ -237,6 +261,18 @@ impl Engine {
         self.model.gpu.queue.submit([enc.finish()]);
     }
 
+    /// Set the next batch, for a pass of `submit`.
+    fn start(&mut self, past: usize, tokens: &[u32], penalty: f32) -> Result<()> {
+        match &mut self.split {
+            Some(s) => s.start(&self.model, past, tokens, penalty),
+            None => {
+                let head = StateHead { past: past as u32, n: tokens.len() as u32, penalty, ..Default::default() };
+                self.model.write_state(head, tokens);
+                Ok(())
+            }
+        }
+    }
+
     /// How much of `prompt` can be reused, restoring the checkpoint if that helps.
     fn reuse_prefix(&mut self, prompt: &[u32]) -> usize {
         // The last prompt token always runs again: its logits are needed.
@@ -246,6 +282,9 @@ impl Engine {
         }
         if self.checkpoint > 0 && self.checkpoint <= common {
             self.model.restore_checkpoint();
+            if let Some(s) = &mut self.split {
+                s.layers.restore();
+            }
             self.written = self.checkpoint;
             return self.checkpoint;
         }
@@ -303,15 +342,24 @@ impl Engine {
         }
         self.make_room(text.len())?;
         let start = self.resume(text);
-        for batch in text[start..].chunks(MAX_BATCH) {
-            if !go_on() {
-                break;
-            }
+        while self.cached.len() < text.len() && go_on() {
             let past = self.cached.len();
-            self.model.write_state(
-                StateHead { past: past as u32, n: batch.len() as u32, penalty: 1.0, ..Default::default() },
-                batch,
-            );
+            if let Some(split) = &mut self.split
+                && let Some(size) = split.visit_size(&self.model, text.len() - past)
+            {
+                let batch = &text[past..past + size];
+                let done = split.read(&mut self.model, past, batch, 1.0, false, |_| go_on())?;
+                self.written = self.written.max(past + size);
+                if !done {
+                    break;
+                }
+                self.cached.extend_from_slice(batch);
+                self.ahead += size;
+                self.model.gpu.wait()?;
+                continue;
+            }
+            let batch = &text[past..text.len().min(past + MAX_BATCH)];
+            self.start(past, batch, 1.0)?;
             self.submit(Pass::Prompt { n: batch.len(), sample: false });
             self.cached.extend_from_slice(batch);
             self.written = self.cached.len();
@@ -369,6 +417,26 @@ impl Engine {
             done = prompt.len();
         }
         while done < prompt.len() {
+            if let Some(split) = &mut self.split
+                && let Some(size) = split.visit_size(&self.model, prompt.len() - done)
+            {
+                let total = prompt.len();
+                let last = done + size == total;
+                let ok = split.read(&mut self.model, done, &prompt[done..done + size], penalty, last, |part| {
+                    on_event(Event::Prompt { done: done + (size as f32 * part) as usize, total })
+                })?;
+                self.written = self.written.max(done + size);
+                if ok {
+                    self.cached.extend_from_slice(&prompt[done..done + size]);
+                    done += size;
+                }
+                if !ok || !on_event(Event::Prompt { done, total }) {
+                    stats.stop = StopReason::Cancelled;
+                    stats.prompt_seconds = start.elapsed().as_secs_f64();
+                    return Ok(stats);
+                }
+                continue;
+            }
             let batch = &prompt[done..(done + MAX_BATCH).min(prompt.len())];
             let last = done + batch.len() == prompt.len();
             // Far enough from the end for another question, and only once.
@@ -377,10 +445,7 @@ impl Engine {
                 self.model.save_early();
                 self.early = done;
             }
-            self.model.write_state(
-                StateHead { past: done as u32, n: batch.len() as u32, penalty, ..Default::default() },
-                batch,
-            );
+            self.start(done, batch, penalty)?;
             self.submit(Pass::Prompt { n: batch.len(), sample: last });
             done += batch.len();
             self.cached.extend_from_slice(batch);
@@ -397,12 +462,17 @@ impl Engine {
         // Rolling caches past this point get overwritten by the reply; the next turn, whose
         // prompt drops the reasoning, resumes from here.
         self.model.save_checkpoint();
+        if let Some(s) = &mut self.split {
+            s.layers.save();
+        }
         self.checkpoint = prompt.len();
 
         // --- decode ---------------------------------------------------------------------
         let mut run = Run { params, stats, on_event: &mut on_event, tok: self.tokenizer.clone(), t0: Instant::now() };
         if run.push(self, &[first]) {
-            if params.sampling.is_pure_greedy() {
+            if self.split.is_some() {
+                self.decode_split(first, &mut run, &mut sampler, &mut seen)?;
+            } else if params.sampling.is_pure_greedy() {
                 self.decode_greedy(first, &mut run)?;
             } else {
                 self.decode_sampled(first, &mut run, &mut sampler, &mut seen)?;
@@ -658,6 +728,80 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// Decoding while the first layers run on the processor. Drafts are known before they are
+    /// checked, because the processor needs them.
+    fn decode_split(&mut self, first: u32, run: &mut Run, sampler: &mut Sampler, seen: &mut [u32]) -> Result<()> {
+        let penalty = run.params.sampling.repeat_penalty;
+        let mut policy = Policy::new(run.params, self);
+        let mut earlier = Repeats::default();
+        let mut next = first;
+        let mut trusted = SHORTEST_COPY as usize;
+        let mut mark = Instant::now();
+        loop {
+            let block = self.model.block();
+            if self.model.reserve(self.cached.len() + 2 * block).is_err() {
+                run.stats.stop = StopReason::ContextFull;
+                return Ok(());
+            }
+            self.follow();
+            let past = self.cached.len() - 1;
+            if penalty != 1.0 {
+                seen[next as usize / 32] |= 1 << (next % 32);
+                self.model.write_seen(seen);
+            }
+            let split = self.split.as_mut().expect("only called for split models");
+            let drafting = policy.draft(&self.cached);
+            let mut copied = false;
+            let tokens = if drafting {
+                let (len, end) = if run.params.copy_drafts { earlier.latest(&self.cached) } else { (0, 0) };
+                copied = len >= if self.model.has_draft() { trusted } else { 1 };
+                if copied {
+                    // A copy that catches up with the end of the text goes round again.
+                    let after = &self.cached[end..];
+                    std::iter::once(next).chain(after.iter().copied().cycle()).take(block).collect()
+                } else if self.model.has_draft() {
+                    split.draft(&self.model, past, next)?
+                } else {
+                    vec![next]
+                }
+            } else {
+                vec![next]
+            };
+            split.start(&self.model, past, &tokens, penalty)?;
+            crate::split::submit(&self.model, Pass::Verify { n: tokens.len() });
+            let cands = self.model.read_candidates(tokens.len())?;
+            self.written = self.written.max(past + tokens.len());
+
+            let mut ids = Vec::with_capacity(tokens.len());
+            for (i, mut c) in cands.into_iter().enumerate() {
+                let id = sampler.pick(&mut c, &ids);
+                ids.push(id);
+                if penalty != 1.0 {
+                    seen[id as usize / 32] |= 1 << (id % 32);
+                }
+                if tokens.get(i + 1) != Some(&id) {
+                    break;
+                }
+            }
+            if copied {
+                run.stats.copied += 1;
+                // After a poor copy only a long match is trusted, until one works out again.
+                trusted = if ids.len() <= 5 { 32 } else { SHORTEST_COPY as usize };
+            }
+            let pass = if drafting { Pass::SpeculateSample } else { Pass::DecodeSample };
+            policy.observe(pass, ids.len(), mark.elapsed().as_secs_f64());
+            mark = Instant::now();
+            run.count(pass, ids.len());
+            next = *ids.last().unwrap();
+            if !run.push(self, &ids) {
+                policy.store(self);
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// Bookkeeping of one `generate` call.
 struct Run<'a> {
     params: &'a GenParams,
@@ -836,14 +980,19 @@ impl Default for Class {
 impl Repeats {
     /// How much of the end of the text is repeated from its latest earlier occurrence.
     fn repeated(&mut self, text: &[u32]) -> usize {
+        self.latest(text).0
+    }
+
+    /// The same, and where that occurrence ends.
+    fn latest(&mut self, text: &[u32]) -> (usize, usize) {
         let run = |end: usize| -> [u32; CLASSES[0]] { text[end - CLASSES[0]..end].try_into().unwrap() };
         // The run at the very end is only looked up, or it would find itself.
         for end in (self.known + 1).max(CLASSES[0])..text.len() {
             self.ends.insert(run(end), end);
             self.known = end;
         }
-        let Some(&end) = (text.len() > CLASSES[0]).then(|| self.ends.get(&run(text.len()))).flatten() else { return 0 };
-        text[..end].iter().rev().zip(text.iter().rev()).take(32).take_while(|(a, b)| a == b).count()
+        let Some(&end) = (text.len() > CLASSES[0]).then(|| self.ends.get(&run(text.len()))).flatten() else { return (0, 0) };
+        (text[..end].iter().rev().zip(text.iter().rev()).take(32).take_while(|(a, b)| a == b).count(), end)
     }
 
     /// `price` is the cost of a round in plain steps.

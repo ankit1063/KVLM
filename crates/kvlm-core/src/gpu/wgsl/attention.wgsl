@@ -99,9 +99,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     rotate(li);
     acc = vec4<f32>(tmp[quad * 4u], tmp[quad * 4u + 1u], tmp[quad * 4u + 2u], tmp[quad * 4u + 3u]);
 //#endif
-//#if GATE
+//#if GATE == 1
     let gate = 1.0 / (1.0 + exp(-y[t * p.y_stride + p.gate_offset + head]));
     acc *= gate;
+//#endif
+//#if GATE == 2
+    // One gate for every value.
+    let own = t * p.y_stride + p.gate_offset + head * HD + quad * 4u;
+    acc *= 1.0 / (1.0 + exp(-vec4<f32>(y[own], y[own + 1u], y[own + 2u], y[own + 3u])));
 //#endif
 
     // Quantise the outputs: 8 lanes share each block of 32.

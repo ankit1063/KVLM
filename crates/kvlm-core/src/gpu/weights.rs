@@ -134,6 +134,13 @@ pub fn stack_ordered(
     Ok(out)
 }
 
+/// Round 32 floats to 8 bits with one scale.
+fn to_bytes(v: &[f32]) -> (f16, [u8; 32]) {
+    let scale = f16::from_f32(v.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0);
+    let step = if scale.to_f32() > 0.0 { scale.to_f32() } else { 1.0 };
+    (scale, std::array::from_fn(|i| (v[i] / step).round().clamp(-127.0, 127.0) as i8 as u8))
+}
+
 /// Spread 32 codes of up to 6 bits: 16 bytes of nibbles and 8 bytes with the upper bits.
 fn split_codes(c: &[u8], codes: &mut [u8], high: &mut [u8]) {
     for j in 0..16 {
@@ -267,12 +274,9 @@ fn pack(gpu: &Arc<Gpu>, kind: MemKind, name: &str, layout: Layout, blocks: usize
                         floats.resize(blocks * 32, 0.0);
                         dequantize(dtype, row, &mut floats);
                         for (b, v) in floats.chunks_exact(32).enumerate() {
-                            let step = f16::from_f32(v.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0);
+                            let (step, bytes) = to_bytes(v);
                             scale(at(b), &step.to_le_bytes());
-                            let step = if step.to_f32() > 0.0 { step.to_f32() } else { 1.0 };
-                            for (d, v) in codes[at(b) * 32..][..32].iter_mut().zip(v) {
-                                *d = (v / step).round().clamp(-127.0, 127.0) as i8 as u8;
-                            }
+                            codes[at(b) * 32..][..32].copy_from_slice(&bytes);
                         }
                     }
                 }
@@ -298,18 +302,45 @@ fn pack(gpu: &Arc<Gpu>, kind: MemKind, name: &str, layout: Layout, blocks: usize
     }
 }
 
-/// Upload a Q8_0 lookup table: per row, 64 words of `i8` then 8 `f16` scales.
+/// Upload a lookup table with 256 values per row as 64 words of `i8`, then 8 `f16` scales.
 pub fn q8_table(gpu: &Arc<Gpu>, kind: MemKind, g: &Gguf, name: &str) -> Result<Buf> {
     let (t, data) = g.tensor(name)?;
-    ensure!(t.dtype == DType::Q8_0 && t.cols == 256, "{name}: expected a 256-wide Q8_0 table");
+    ensure!(t.cols == 256, "{name}: expected a table with rows of 256 values");
     let mut out = vec![0u8; t.rows * 272];
-    for (dst, row) in out.chunks_exact_mut(272).zip(data.chunks_exact(t.dtype.row_bytes(t.cols))) {
+    let stride = t.dtype.row_bytes(t.cols);
+    out.par_chunks_exact_mut(272).zip(data.par_chunks_exact(stride)).for_each(|(dst, row)| {
+        if t.dtype != DType::Q8_0 {
+            let mut v = [0.0; 256];
+            dequantize(t.dtype, row, &mut v);
+            for (b, v) in v.chunks_exact(32).enumerate() {
+                let (step, codes) = to_bytes(v);
+                dst[256 + b * 2..][..2].copy_from_slice(&step.to_le_bytes());
+                dst[b * 32..][..32].copy_from_slice(&codes);
+            }
+            return;
+        }
         for (b, src) in row.chunks_exact(34).enumerate() {
             dst[b * 32..][..32].copy_from_slice(&src[2..]);
             dst[256 + b * 2..][..2].copy_from_slice(&src[..2]);
         }
-    }
+    });
     Ok(gpu.upload(kind, name, &out))
+}
+
+/// Upload `1 / rms` of every row of an embedding table.
+pub fn row_scales(gpu: &Arc<Gpu>, kind: MemKind, g: &Gguf, name: &str, eps: f32) -> Result<Buf> {
+    let (t, data) = g.tensor(name)?;
+    let rows = data.par_chunks_exact(t.dtype.row_bytes(t.cols));
+    let scales: Vec<f32> = rows
+        .map_init(
+            || vec![0f32; t.cols],
+            |v, row| {
+                dequantize(t.dtype, row, v);
+                1.0 / (v.iter().map(|v| v * v).sum::<f32>() / t.cols as f32 + eps).sqrt()
+            },
+        )
+        .collect();
+    Ok(gpu.upload(kind, "embedding norms", bytemuck::cast_slice(&scales)))
 }
 
 /// Upload small float tensors back to back.
