@@ -16,6 +16,8 @@ pub enum Kernel {
     /// Attention for long batches on the matrix units, and its preparation.
     AttentionTiles,
     AttentionUnits,
+    /// The same in one pass, on matrices shared by a workgroup. See wide.rs.
+    AttentionWide,
     Accept,
     DynConv,
     TopK,
@@ -29,7 +31,7 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
     // Directives have to come before everything else.
     let mut out = String::from(match kernel {
         Kernel::MatMulUnits | Kernel::AttentionUnits => "enable f16;\nenable wgpu_cooperative_matrix;\n",
-        Kernel::Tiles | Kernel::AttentionTiles => "enable f16;\n",
+        Kernel::Tiles | Kernel::AttentionTiles | Kernel::AttentionWide => "enable f16;\n",
         _ => "",
     });
     for (k, v) in defs {
@@ -56,6 +58,7 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
         Kernel::Attention => &[KV, KV_READ, include_str!("wgsl/attention.wgsl")],
         Kernel::AttentionTiles => &[KV, KV_READ, include_str!("wgsl/attention_tiles.wgsl")],
         Kernel::AttentionUnits => &[include_str!("wgsl/attention_units.wgsl")],
+        Kernel::AttentionWide => &[include_str!("wgsl/attention_wide.wgsl")],
         Kernel::Accept => &[include_str!("wgsl/accept.wgsl")],
         Kernel::DynConv => &[QUANT, include_str!("wgsl/dynconv.wgsl")],
         Kernel::TopK => &[include_str!("wgsl/topk.wgsl")],

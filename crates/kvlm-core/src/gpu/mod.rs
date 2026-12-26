@@ -7,6 +7,7 @@
 mod model;
 mod shader;
 mod weights;
+mod wide;
 
 pub(crate) use model::{CONTEXT_LIMIT, SHORTEST_COPY_ALONE};
 pub use model::{GpuModel, KvPrecision, MAX_BATCH, OUT_RING, Pass, StateHead, TOP_K};
@@ -66,6 +67,8 @@ pub struct Gpu {
     pub timestamps: bool,
     /// Whether prompts can be read on the GPU's matrix units (tensor cores).
     pub matrix_units: bool,
+    /// Whether a whole workgroup can share one matrix. See wide.rs.
+    pub wide_matrices: bool,
     pipelines: Mutex<HashMap<String, Arc<wgpu::ComputePipeline>>>,
     memory: Mutex<MemoryUse>,
 }
@@ -132,27 +135,45 @@ impl Gpu {
         let units = wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
         let matrix_units = has_matrix_units(&adapter) && have.contains(units);
         let wanted_units = if matrix_units { units } else { wgpu::Features::empty() };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let desc = wgpu::DeviceDescriptor {
             label: Some("kvlm"),
             required_features: (have & wanted) | wanted_units,
             required_limits: limits,
             memory_hints: wgpu::MemoryHints::Performance,
-            // SAFETY: the only experimental feature asked for is cooperative matrices. Their one
-            // kernel stays inside its buffers and calls them from uniform control flow.
+            // SAFETY: the only experimental features asked for are cooperative matrices and, for
+            // wide.rs, finished SPIR-V. The kernels stay inside their buffers and use matrices
+            // from uniform control flow.
             experimental_features: if matrix_units {
                 unsafe { wgpu::ExperimentalFeatures::enabled() }
             } else {
                 wgpu::ExperimentalFeatures::disabled()
             },
             ..Default::default()
-        }))
-        .with_context(|| format!("cannot open {}", info.name))?;
+        };
+        // `KVLM_WIDE_MATRICES=0` switches these off, to compare.
+        let finished = wgpu::Features::PASSTHROUGH_SHADERS;
+        let wide = (matrix_units
+            && have.contains(finished)
+            && desc.required_limits.max_compute_invocations_per_workgroup >= 256
+            && std::env::var("KVLM_WIDE_MATRICES").as_deref() != Ok("0"))
+        .then(|| {
+            let desc = wgpu::DeviceDescriptor { required_features: desc.required_features | finished, ..desc.clone() };
+            wide::open(&adapter, &desc)
+        })
+        .flatten();
+        let wide_matrices = wide.is_some();
+        let (device, queue) = match wide {
+            Some(open) => open,
+            None => pollster::block_on(adapter.request_device(&desc))
+                .with_context(|| format!("cannot open {}", info.name))?,
+        };
         Ok(Arc::new(Self {
             device,
             queue,
             info,
             timestamps: have.contains(wanted),
             matrix_units,
+            wide_matrices,
             pipelines: Mutex::default(),
             memory: Mutex::default(),
         }))
@@ -204,6 +225,11 @@ impl Gpu {
             return p.clone();
         }
         let source = shader::source(kernel, defs);
+        if kernel == shader::Kernel::AttentionWide {
+            let p = Arc::new(self.wide_pipeline(&key, &source, defs));
+            self.pipelines.lock().unwrap().insert(key, p.clone());
+            return p;
+        }
         // SAFETY: every index in the kernels is derived from sizes fixed at graph build time and
         // all loops are finite, so the robustness checks (which cost speed) are not needed.
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -230,6 +256,57 @@ impl Gpu {
         }));
         self.pipelines.lock().unwrap().insert(key, p.clone());
         p
+    }
+
+    /// Compile attention_wide.wgsl. wgpu cannot see into finished SPIR-V, so the layout is spelled out.
+    fn wide_pipeline(&self, key: &str, source: &str, defs: &[(&str, u32)]) -> wgpu::ComputePipeline {
+        let get = |name: &str| defs.iter().find(|d| d.0 == name).map_or(0, |d| d.1);
+        let bindings = [0, 4, 5, 6, 7, 8];
+        let shape = wide::Shape { tokens: get("TOKENS"), span: get("SPAN"), values: get("HD") };
+        let words = wide::compile(source, &bindings, &shape).unwrap_or_else(|e| panic!("kernel {key} does not compile: {e}"));
+        // SAFETY: the code comes from `wide::compile` and stays inside its buffers.
+        let module = unsafe {
+            self.device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                label: Some(key),
+                entry_points: vec![wgpu::PassthroughShaderEntryPoint {
+                    name: "main".into(),
+                    workgroup_size: (get("LANES"), 1, 1),
+                }]
+                .into(),
+                spirv: Some(words.into()),
+                ..Default::default()
+            })
+        };
+        let entries: Vec<_> = bindings
+            .iter()
+            .map(|&binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: match binding {
+                        0 => wgpu::BufferBindingType::Uniform,
+                        _ => wgpu::BufferBindingType::Storage { read_only: false },
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect();
+        let group = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(key), entries: &entries });
+        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(key),
+            bind_group_layouts: &[Some(&group)],
+            ..Default::default()
+        });
+        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(key),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
     }
 
     pub fn wait(&self) -> Result<()> {

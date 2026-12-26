@@ -37,6 +37,8 @@ const WEIGHTS_AT_ONCE: u64 = 20 << 20;
 const LEAST_HEADS: u32 = 8;
 /// The number of heads taken at a time is a multiple of this.
 const HEAD_STEP: u32 = 4;
+/// The most positions that attention_wide.wgsl takes at a time.
+const SPAN: usize = 64;
 /// Tiles of 16 tokens and pieces of 16 values per workgroup of its last pass.
 const MIX_TILES: u32 = 2;
 const MIX_PIECES: u32 = 4;
@@ -158,6 +160,8 @@ struct Scan {
 struct Units {
     cache: Stage,
     queries: Stage,
+    /// All in one pass, with the tokens per workgroup, on GPUs that can. Replaces `passes`.
+    wide: Option<(Stage, u32)>,
     /// Score, weigh and mix, for the heads from every `HEAD_STEP`-th on.
     passes: Vec<[Stage; 3]>,
     /// Tiles of 16 tokens per workgroup of the first pass.
@@ -185,6 +189,11 @@ impl Scan {
             let seen = reach.min(self.window.saturating_add(MAX_BATCH as u32 + 16));
             run(&u.cache, [seen.div_ceil(self.per_group), self.kv_heads, 1]);
             run(&u.queries, [t, self.heads.div_ceil(self.per_group), 1]);
+            if let Some((stage, tokens)) = &u.wide {
+                run(stage, [t.div_ceil(*tokens), self.heads, 1]);
+                run(&self.combine_whole, [t, self.heads, 1]);
+                return;
+            }
             let fit = (WEIGHTS_AT_ONCE / weight_bytes(t, seen)) as u32;
             let n = (fit / HEAD_STEP * HEAD_STEP).max(LEAST_HEADS);
             for first in (0..self.heads).step_by(n as usize) {
@@ -638,7 +647,7 @@ impl GpuModel {
         gpu.queue.submit([enc.finish()]);
         if gpu.matrix_units {
             // Scores are computed for pairs of tiles, which read past the last position.
-            let tiled = cap.max(sliding_slots).min(TILED_CONTEXT) + 48;
+            let tiled = cap.max(sliding_slots).min(TILED_CONTEXT) + 16 + SPAN;
             let bytes = (tiled * kvh * d * 2) as u64;
             self.s.key_tiles = gpu.storage(MemKind::Scratch, "key tiles", bytes);
             self.s.value_tiles = gpu.storage(MemKind::Scratch, "value tiles", bytes);
@@ -877,20 +886,28 @@ impl GpuModel {
                 self.stage(Kernel::AttentionUnits, &[&shape[..], &[kv[1], scale]].concat(), &params, &bufs)
             };
             let peaks = (2, &s.peaks);
+            let plain = ("PLAIN", self.gpu.wide_matrices as u32);
+            let wide = self.gpu.wide_matrices.then(|| {
+                // Long heads need more registers, which leaves less for the rest.
+                let tokens = if d < 256 { 64 } else { 32 };
+                let shape = [("TOKENS", tokens), ("SPAN", tokens), ("LANES", 128), kv[1], scale];
+                let bufs = [(4, &s.state), queries, keys, values, (8, &s.parts)];
+                (self.stage(Kernel::AttentionWide, &shape, &params, &bufs), tokens)
+            });
             Units {
                 cache: self.stage(
                     Kernel::AttentionTiles,
-                    &[kv[0], kv[1], kv[2], ("QUERIES", 0)],
+                    &[kv[0], kv[1], kv[2], ("QUERIES", 0), plain],
                     &params,
                     &[(2, &c.k), (3, &c.v), (4, &s.state), keys, values],
                 ),
                 queries: self.stage(
                     Kernel::AttentionTiles,
-                    &[kv[0], kv[1], kv[2], ("QUERIES", 1)],
+                    &[kv[0], kv[1], kv[2], ("QUERIES", 1), plain],
                     &params,
                     &[(1, &s.q), queries],
                 ),
-                passes: (0..heads)
+                passes: (0..if wide.is_some() { 0 } else { heads })
                     .step_by(HEAD_STEP as usize)
                     .map(|first| {
                         [
@@ -900,6 +917,7 @@ impl GpuModel {
                         ]
                     })
                     .collect(),
+                wide,
                 score_tiles,
                 mix_shares: d / 16 / MIX_PIECES,
             }

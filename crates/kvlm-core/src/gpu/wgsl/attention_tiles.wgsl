@@ -5,6 +5,7 @@
 // else     one workgroup per 256 / QUADS positions and key/value head. Every head and token of the batch
 //          then reads the same decoded entries, instead of decoding them again:
 //            kt, vt[position / 16][kv head][column / 16][position % 16][column % 16]
+//          With PLAIN, for attention_wide.wgsl: qt[token][head][column], kt[position][kv head][column].
 //          Positions count from the first one the batch can see, rounded down to a tile.
 
 // Pieces of 16 values in a head, and heads or positions per workgroup.
@@ -24,7 +25,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let head = wg.y * PER_GROUP + li / QUADS;
     let quad = li % QUADS;
     if (head >= p.heads || li >= PER_GROUP * QUADS) { return; }
+//#if PLAIN
+    let to = (t * p.heads + head) * QUADS + quad;
+//#else
     let to = (((t >> 4u) * p.heads + head) * PIECES + (quad >> 2u)) * 64u + (t & 15u) * 4u + (quad & 3u);
+//#endif
     qt[to] = vec4<f16>(q[(t * p.heads + head) * QUADS + quad]);
 }
 //#else
@@ -43,7 +48,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let kv = wg.y;
     let quad = li % QUADS;
     let entry = ((pos % p.slots) * p.kv_heads + kv) * KV_WORDS;
+//#if PLAIN
+    let to = (rel * p.kv_heads + kv) * QUADS + quad;
+//#else
     let to = (((rel >> 4u) * p.kv_heads + kv) * PIECES + (quad >> 2u)) * 64u + (rel & 15u) * 4u + (quad & 3u);
+//#endif
     kt[to] = vec4<f16>(key4(entry, quad) * key_scale(entry, quad >> 3u));
     vt[to] = vec4<f16>(value4(entry, quad));
 }
