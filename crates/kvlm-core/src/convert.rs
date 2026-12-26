@@ -1,9 +1,12 @@
-//! Turns drafters published as `safetensors` into small GGUF files.
+//! Turns drafters and LoopRes models published as `safetensors` into small GGUF files.
 //!
 //! Drafters come in half precision, several times as large as they have to be: a draft is only a
 //! guess, which the model checks. Matrices go to 4 bits here, and the small ones to 8.
 
-use crate::gguf::{DType, Gguf, dequantize};
+use crate::{
+    config::Loop,
+    gguf::{DType, Gguf, Value, dequantize},
+};
 use anyhow::{Context, Result, bail, ensure};
 use half::{bf16, f16};
 use memmap2::Mmap;
@@ -31,7 +34,7 @@ impl SafeTensors {
 
     /// The shape and all values of a tensor.
     fn get(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
-        let t = self.list.get(name).with_context(|| format!("the drafter has no tensor {name}"))?;
+        let t = self.list.get(name).with_context(|| format!("the file has no tensor {name}"))?;
         let number = |v: &Json| v.as_u64().map(|v| v as usize);
         let numbers = |key: &str| t[key].as_array().and_then(|v| v.iter().map(number).collect::<Option<Vec<_>>>());
         let (shape, at) = (numbers("shape").context("a tensor has no shape")?, numbers("data_offsets").context("a tensor has no place")?);
@@ -187,6 +190,50 @@ impl Writer {
         v.iter().for_each(|&v| self.meta.extend((v as u32).to_le_bytes()));
     }
 
+    /// Copy a value from another file.
+    fn copy(&mut self, name: &str, v: &Value) -> Result<()> {
+        fn put(v: &Value, meta: &mut Vec<u8>) -> Result<u32> {
+            Ok(match v {
+                Value::UInt(v) => {
+                    meta.extend(u32::try_from(*v)?.to_le_bytes());
+                    4
+                }
+                Value::Int(v) => {
+                    meta.extend(i32::try_from(*v)?.to_le_bytes());
+                    5
+                }
+                Value::Float(v) => {
+                    meta.extend((*v as f32).to_le_bytes());
+                    6
+                }
+                Value::Bool(v) => {
+                    meta.push(*v as u8);
+                    7
+                }
+                Value::Str(s) => {
+                    Writer::text(meta, s);
+                    8
+                }
+                Value::Array(a) => {
+                    let mut items = vec![];
+                    let mut kind = 4;
+                    for v in a {
+                        kind = put(v, &mut items)?;
+                    }
+                    meta.extend(kind.to_le_bytes());
+                    meta.extend((a.len() as u64).to_le_bytes());
+                    meta.extend(items);
+                    9
+                }
+            })
+        }
+        let mut body = vec![];
+        let kind = put(v, &mut body)?;
+        self.key(name, kind);
+        self.meta.extend(body);
+        Ok(())
+    }
+
     /// Add a tensor. `shape` has the length of a row last.
     fn tensor(&mut self, name: impl Into<String>, shape: &[usize], v: &[f32], dtype: DType) -> Result<()> {
         let name = name.into();
@@ -243,6 +290,112 @@ impl Writer {
         Ok(())
     }
 }
+
+/// Convert what lies in the folder `from`: a LoopRes model, or a drafter.
+pub fn folder(from: &Path, to: &Path, model: &Gguf) -> Result<()> {
+    let config = std::fs::read(from.join("config.json")).with_context(|| format!("{} has no config.json", from.display()))?;
+    let c: Json = serde_json::from_slice(&config).context("config.json is damaged")?;
+    if c["architectures"][0].as_str() == Some("LoopResForCausalLM") { loopres(from, to, &c, model) } else { drafter(from, to, model) }
+}
+
+/// Convert a LoopRes model built on a Qwen3. `model` is any Qwen3 with the same vocabulary: its
+/// tokenizer goes into the new file.
+fn loopres(from: &Path, to: &Path, c: &Json, model: &Gguf) -> Result<()> {
+    let st = SafeTensors::open(&from.join("model.safetensors"))?;
+    let uint = |key: &str| c[key].as_u64().map(|v| v as usize).with_context(|| format!("config.json lacks {key}"));
+    let (layers, hidden) = (uint("num_hidden_layers")?, uint("hidden_size")?);
+    let at = |i: usize| c["loop_layers"][i].as_u64().map(|v| v as usize).context("config.json lacks loop_layers");
+    let l = Loop { first: at(0)?, last: at(1)?, steps: uint("steps")?, blocks: uint("attn_res_blocks")? };
+    ensure!(uint("previous_step")? == 1, "KVLM only knows loops that look back one step");
+    ensure!(l.first < l.last && l.last <= layers && l.steps > 0 && (1..=4).contains(&l.blocks), "config.json describes an impossible loop");
+    let mut w = Writer::default();
+    w.string("general.architecture", "loopres");
+    w.string("general.name", "LoopRes Qwen3");
+    w.string("general.license", "mit");
+    w.uint("general.file_type", 15);
+    for (key, v) in [
+        ("block_count", layers),
+        ("embedding_length", hidden),
+        ("feed_forward_length", uint("intermediate_size")?),
+        ("context_length", uint("max_position_embeddings")?),
+        ("attention.head_count", uint("num_attention_heads")?),
+        ("attention.head_count_kv", uint("num_key_value_heads")?),
+        ("attention.key_length", uint("head_dim")?),
+        ("loop.first", l.first),
+        ("loop.last", l.last),
+        ("loop.steps", l.steps),
+        ("loop.blocks", l.blocks),
+    ] {
+        w.uint(&format!("loopres.{key}"), v);
+    }
+    w.float("loopres.attention.layer_norm_rms_epsilon", c["rms_norm_eps"].as_f64().context("config.json lacks rms_norm_eps")?);
+    let base = c["rope_parameters"]["rope_theta"].as_f64().or(c["rope_theta"].as_f64());
+    w.float("loopres.rope.freq_base", base.context("config.json lacks rope_theta")?);
+    let mut tokenizer: Vec<_> = model.meta.iter().filter(|(k, _)| k.starts_with("tokenizer.")).collect();
+    tokenizer.sort_by_key(|(k, _)| k.as_str());
+    for (k, v) in tokenizer {
+        w.copy(k, v)?;
+    }
+
+    let mut put = |to: String, from: &str, dtype: DType| -> Result<()> {
+        let (shape, v) = st.get(from)?;
+        w.tensor(to, &shape, &v, dtype)
+    };
+    use DType::{F32, Q4K, Q8_0};
+    // The table is the output matrix too, where errors show most.
+    put("token_embd.weight".into(), "model.embed_tokens.weight", Q8_0)?;
+    put("output_norm.weight".into(), "model.norm.weight", F32)?;
+    for i in 0..layers {
+        for (to, from, dtype) in LAYER {
+            put(format!("blk.{i}.{to}"), &format!("model.layers.{i}.{from}"), if dtype == F32 { F32 } else { Q4K })?;
+        }
+    }
+
+    // Every average needs one vector and one number per source.
+    let vector = |name: String| -> Result<Vec<f32>> { Ok(st.get(&format!("model.{name}"))?.1) };
+    let (mut queries, mut biases) = (vec![], vec![]);
+    for n in 0..l.reads() {
+        let (layer, step) = (l.first + n / 2 % (l.last - l.first), n / 2 / (l.last - l.first));
+        let half = if n % 2 == 0 { "attn" } else { "mlp" };
+        let [own, content, norm] = if n + 1 == l.reads() {
+            ["output_loop_query", "output_content_query", "output_content_norm.weight"].map(String::from)
+        } else {
+            [format!("{half}_loop_query.{step}"), format!("{half}_content_query.{step}"), format!("{half}_content_norm.weight")]
+                .map(|name| format!("layers.{layer}.{name}"))
+        };
+        let (own, content, norm) = (vector(own)?, vector(content)?, vector(norm)?);
+        ensure!(content.len() == hidden && norm.len() == hidden && own.len() == hidden, "the loop has an unknown layout");
+        queries.extend(content.iter().zip(&norm).map(|(a, b)| a * b));
+        let read = l.read(n);
+        let mut row = [0f32; 8];
+        let keys = std::iter::once("prelude_key".to_owned()).chain(read.sums.iter().enumerate().map(|(i, (step, block))| {
+            let kind = if read.unfinished && i + 1 == read.sums.len() { "update_keys" } else { "block_keys" };
+            format!("{kind}.{step}.{block}")
+        }));
+        for (row, key) in row.iter_mut().zip(keys) {
+            *row = vector(key)?.iter().zip(&own).map(|(a, b)| a * b).sum();
+        }
+        biases.extend(row);
+    }
+    w.tensor("loop_query.weight", &[l.reads(), hidden], &queries, F32)?;
+    w.tensor("loop_bias.weight", &[l.reads(), 8], &biases, F32)?;
+    w.save(to)
+}
+
+/// The names of a layer's tensors in GGUF files and elsewhere.
+const LAYER: [(&str, &str, DType); 11] = [
+    ("attn_q.weight", "self_attn.q_proj.weight", DType::Q4K),
+    ("attn_k.weight", "self_attn.k_proj.weight", DType::Q4K),
+    ("attn_v.weight", "self_attn.v_proj.weight", DType::Q4K),
+    ("attn_output.weight", "self_attn.o_proj.weight", DType::Q4K),
+    ("ffn_gate.weight", "mlp.gate_proj.weight", DType::Q4K),
+    ("ffn_up.weight", "mlp.up_proj.weight", DType::Q4K),
+    ("ffn_down.weight", "mlp.down_proj.weight", DType::Q4K),
+    ("attn_norm.weight", "input_layernorm.weight", DType::F32),
+    ("ffn_norm.weight", "post_attention_layernorm.weight", DType::F32),
+    ("attn_q_norm.weight", "self_attn.q_norm.weight", DType::F32),
+    ("attn_k_norm.weight", "self_attn.k_norm.weight", DType::F32),
+];
 
 /// Convert the drafter in the folder `from`, which has a `config.json` and a `model.safetensors`:
 /// DFlash 2 as Red Hat's speculators publish it, or Tencent's DSpine. `model` is what it drafts for:
@@ -305,26 +458,13 @@ pub fn drafter(from: &Path, to: &Path, model: &Gguf) -> Result<()> {
     put("enc.output_norm.weight".into(), "hidden_norm.weight", F32)?;
     put("output_norm.weight".into(), "norm.weight", F32)?;
     for i in 0..layers {
-        let names = [
-            ("attn_q.weight", "self_attn.q_proj.weight", Q4K),
-            ("attn_k.weight", "self_attn.k_proj.weight", Q4K),
-            ("attn_v.weight", "self_attn.v_proj.weight", Q4K),
-            ("attn_output.weight", "self_attn.o_proj.weight", Q4K),
-            ("ffn_gate.weight", "mlp.gate_proj.weight", Q4K),
-            ("ffn_up.weight", "mlp.up_proj.weight", Q4K),
-            ("ffn_down.weight", "mlp.down_proj.weight", Q4K),
-            ("attn_norm.weight", "input_layernorm.weight", F32),
-            ("ffn_norm.weight", "post_attention_layernorm.weight", F32),
-            ("attn_q_norm.weight", "self_attn.q_norm.weight", F32),
-            ("attn_k_norm.weight", "self_attn.k_norm.weight", F32),
-        ];
         let conv = [
             ("attn_conv_proj.weight", "attention_conv.kernel_projection.weight", Q8_0),
             ("ffn_conv_proj.weight", "mlp_conv.kernel_projection.weight", Q8_0),
             ("attn_conv_base", "attention_conv.base_kernel", F32),
             ("ffn_conv_base", "mlp_conv.base_kernel", F32),
         ];
-        for (to, from, dtype) in names.into_iter().chain(conv.into_iter().filter(|_| !dspine)) {
+        for (to, from, dtype) in LAYER.into_iter().chain(conv.into_iter().filter(|_| !dspine)) {
             put(format!("blk.{i}.{to}"), &format!("layers.{i}.{from}"), dtype)?;
         }
     }

@@ -6,7 +6,7 @@ use crate::{
 };
 use kvlm_core::{KvPrecision, Speculation};
 use rune::{Color, El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{ScrollBar, SegmentedControl, Slider};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, SegmentedControl, Slider};
 
 const WIDTH: f32 = 340.0;
 const INNER: f32 = WIDTH - 48.0;
@@ -29,6 +29,7 @@ pub fn view(s: &App, t: &Theme) -> El {
                 .child(speed(s, t))
                 .child(tokens(s, t))
                 .child(memory(s, t))
+                .child(remembered(s, t))
                 .child(settings(s, t)),
         )
         .scroll_bar(&t.kit);
@@ -147,6 +148,64 @@ fn memory(s: &App, t: &Theme) -> El {
     section("Graphics memory", t)
         .child(stacked(&parts, m.total() as f64, t))
         .child(figure("Total", format!("{:.2} GB", m.total() as f64 / 1e9), t))
+}
+
+/// What KVLM knows about the user from earlier chats, with a way to delete each fact.
+fn remembered(s: &App, t: &Theme) -> El {
+    let k = &t.kit;
+    let small = |label: &str| Button::new(label).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small);
+    let switch = SegmentedControl::new(&["On", "Off"], Some(!s.remember as usize))
+        .key("remember")
+        .label("Memory between chats")
+        .width(Some(INNER))
+        .on_pick(|s: &mut App, i, _: &mut Tx| s.remember = i == 0)
+        .build(k);
+    let note = |v: &str| text(v).font(LABEL).color(k.c.text_muted).wrap();
+    let c = section("Memory between chats", t).child(switch);
+    let Some(m) = &s.memory else {
+        return c.child(note("The file with the memory is damaged, so KVLM leaves it alone."));
+    };
+    let c = c.child(note(if m.facts().is_empty() {
+        "When you say something lasting about yourself, KVLM notes it here, on this computer only, and uses it where it fits."
+    } else {
+        "KVLM uses these where they fit. They stay on this computer."
+    }));
+    if m.facts().is_empty() {
+        return c;
+    }
+    let mut list = col().w_full().gap(2.0);
+    for f in m.facts().iter().rev() {
+        let subject = f.subject.clone();
+        list = list.child(
+            row()
+                .key(format!("fact-{subject}"))
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(format!("{}: {}", f.subject, f.text)).font(LABEL).color(k.c.text_base).wrap().grow(1.0).min_w(0.0),
+                )
+                .child(
+                    small("Delete")
+                        .on_press(move |s: &mut App| {
+                            if let Some(m) = &mut s.memory {
+                                let _ = m.forget(&subject);
+                            }
+                        })
+                        .build(k),
+                ),
+        );
+    }
+    c.child(list).child(row().child(
+        small("Delete all")
+            .on_press(|s: &mut App| {
+                if let Some(m) = &mut s.memory {
+                    let _ = m.forget_all();
+                }
+            })
+            .build(k)
+            .key("forget-all"),
+    ))
 }
 
 fn settings(s: &App, t: &Theme) -> El {

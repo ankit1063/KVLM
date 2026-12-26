@@ -62,7 +62,7 @@ struct Scratch {
 /// Whether the layers of a file can run here.
 pub fn supported(g: &Gguf, c: &ModelConfig) -> bool {
     let plain = c.layers.iter().all(|&k| k != LayerKind::Conv) && c.activation == Activation::Silu;
-    plain
+    plain && c.looped.is_none()
         && c.gate != Gate::Head
         && g.tensors.iter().filter(|(n, t)| n.starts_with("blk.") && t.rows > 1).all(|(_, t)| t.dtype == DType::Q4K && t.rows % 32 == 0)
 }

@@ -42,7 +42,57 @@ pub enum Gate {
 }
 
 /// Architectures (`general.architecture`) whose layers KVLM knows.
-pub const ARCHITECTURES: [&str; 6] = ["lfm3", "llama", "mistral3", "qwen3", "gemma3", "muse-glimmer"];
+pub const ARCHITECTURES: [&str; 7] = ["lfm3", "llama", "mistral3", "qwen3", "gemma3", "muse-glimmer", "loopres"];
+
+/// The loop of a LoopRes model (arXiv 2611.31094): Qwen3, but the layers from `first` to before
+/// `last` run `steps` times, in `blocks` blocks. Each half of such a layer adds its output to the
+/// sum of its block, and its input is a weighted average of the sums so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loop {
+    pub first: usize,
+    pub last: usize,
+    pub steps: usize,
+    pub blocks: usize,
+}
+
+/// One of those averages. The output of the layers before the loop is always part of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopRead {
+    /// Step and block of the other sums it covers.
+    pub sums: Vec<(usize, usize)>,
+    /// Whether the last of them is the unfinished one of its own block.
+    pub unfinished: bool,
+}
+
+impl Loop {
+    fn core(&self) -> usize {
+        self.last - self.first
+    }
+    /// How many more passes through a layer there are than layers.
+    pub fn extra(&self) -> usize {
+        self.core() * (self.steps - 1)
+    }
+    /// Two for each pass through a layer in the loop, and one for the output.
+    pub fn reads(&self) -> usize {
+        self.core() * self.steps * 2 + 1
+    }
+    /// The step and the block of a pass, and whether it starts the block. `il` counts passes.
+    pub fn place(&self, il: usize) -> Option<(usize, usize, bool)> {
+        let n = il.checked_sub(self.first).filter(|&n| n < self.core() * self.steps)?;
+        let (i, size) = (n % self.core(), self.core() / self.blocks);
+        Some((n / self.core(), i / size, i % size == 0))
+    }
+    /// Before the attention or the feed-forward half of a pass, or after the last one.
+    pub fn read(&self, n: usize) -> LoopRead {
+        let (step, block, unfinished) = match self.place(self.first + n / 2) {
+            Some((step, block, starts)) => (step, block, !starts || n % 2 == 1),
+            None => (self.steps - 1, self.blocks, false),
+        };
+        let mut sums: Vec<_> = step.checked_sub(1).into_iter().flat_map(|s| (0..self.blocks).map(move |b| (s, b))).collect();
+        sums.extend((0..block + unfinished as usize).map(|b| (step, b)));
+        LoopRead { sums, unfinished }
+    }
+}
 
 /// A decoder-only model: attention or convolution, then a gated feed-forward layer.
 ///
@@ -84,7 +134,9 @@ pub struct ModelConfig {
     pub rope_neighbours: bool,
     /// The output matrix: the embedding table, or one of its own.
     pub head: &'static str,
+    /// One for each pass, so with a loop more than the file has.
     pub layers: Vec<LayerKind>,
+    pub looped: Option<Loop>,
 }
 
 impl ModelConfig {
@@ -120,7 +172,7 @@ impl ModelConfig {
             None => vec![true; n_layers],
         };
         ensure!(kv.len() == n_layers && sliding.len() == n_layers, "per-layer lists do not match the layer count");
-        let layers: Vec<_> = kv
+        let mut layers: Vec<_> = kv
             .iter()
             .zip(&sliding)
             .map(|(&kv, &sliding)| match (kv, sliding) {
@@ -129,6 +181,19 @@ impl ModelConfig {
                 _ => LayerKind::Full,
             })
             .collect();
+        let looped = if arch == "loopres" {
+            let number = |k: &str| g.usize(&key(k));
+            let l = Loop { first: number("loop.first")?, last: number("loop.last")?, steps: number("loop.steps")?, blocks: number("loop.blocks")? };
+            ensure!(
+                hidden == 2048 && l.first > 0 && l.first < l.last && l.last < n_layers && l.steps > 0
+                    && (1..=4).contains(&l.blocks) && l.core() % l.blocks == 0 && !layers.contains(&LayerKind::Conv),
+                "KVLM does not know this kind of loop"
+            );
+            layers.resize(n_layers + l.extra(), LayerKind::Full);
+            Some(l)
+        } else {
+            None
+        };
 
         let attn = AttnShape {
             heads,
@@ -183,6 +248,7 @@ impl ModelConfig {
             rope_neighbours: matches!(arch.as_str(), "llama" | "mistral3" | "muse-glimmer"),
             head: if has("output.weight") { "output.weight" } else { "token_embd.weight" },
             layers,
+            looped,
             arch,
         };
         ensure!(cfg.hidden % 32 == 0 && cfg.ffn % 32 == 0, "layer widths must be multiples of 32");
@@ -202,6 +268,17 @@ impl ModelConfig {
         }
     }
 
+    /// The layer in the file that a pass runs.
+    pub fn stored(&self, il: usize) -> usize {
+        match &self.looped {
+            Some(l) if il >= l.first => match l.place(il) {
+                Some(_) => l.first + (il - l.first) % l.core(),
+                None => il - l.extra(),
+            },
+            _ => il,
+        }
+    }
+
     /// The matrices and vectors a layer consists of.
     pub fn layer_tensors(&self, il: usize) -> Vec<String> {
         let mut names = vec!["attn_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"];
@@ -213,7 +290,7 @@ impl ModelConfig {
             names.extend(if self.gate != Gate::None { &["attn_gate"][..] } else { &[] });
         }
         names.extend(if self.post_norm { &["post_attention_norm", "post_ffw_norm"][..] } else { &[] });
-        names.iter().map(|n| format!("blk.{il}.{n}.weight")).collect()
+        names.iter().map(|n| format!("blk.{}.{n}.weight", self.stored(il))).collect()
     }
 
     /// Refuse a file with tensors KVLM would ignore, such as biases or experts. Running it
@@ -223,6 +300,7 @@ impl ModelConfig {
         if let Some(missing) = known.iter().find(|n| !g.tensors.contains_key(*n)) {
             anyhow::bail!("this file has no tensor {missing}");
         }
+        known.extend(self.looped.iter().flat_map(|_| ["loop_query.weight", "loop_bias.weight"].map(String::from)));
         known.extend(["token_embd.weight", "output.weight", "output_norm.weight", "rope_freqs.weight"].map(String::from));
         // `v.` and `mm.` belong to the image encoder, which text does not need.
         let ignored = |n: &str| n.starts_with("v.") || n.starts_with("mm.");

@@ -7,6 +7,7 @@
 mod lanes;
 mod model;
 mod shader;
+pub mod tune;
 mod upload;
 mod weights;
 mod wide;
@@ -17,6 +18,7 @@ pub use model::{GpuModel, KvPrecision, MAX_BATCH, OUT_RING, Pass, StateHead, TOP
 use crate::cpu::matrix::Shared;
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
+use tune::Kernels;
 use upload::Upload;
 use wgpu::util::DeviceExt;
 
@@ -120,13 +122,11 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 }
 
 /// matmul_units.wgsl multiplies 16x16 half-float tiles in subgroups of exactly 32 lanes.
-/// `KVLM_MATRIX_UNITS=0` switches it off, to compare.
 fn has_matrix_units(adapter: &wgpu::Adapter) -> bool {
     use wgpu::CooperativeScalarType::F16;
     let info = adapter.get_info();
     let tiles = adapter.cooperative_matrix_properties();
-    std::env::var("KVLM_MATRIX_UNITS").as_deref() != Ok("0")
-        && (info.subgroup_min_size, info.subgroup_max_size) == (32, 32)
+    (info.subgroup_min_size, info.subgroup_max_size) == (32, 32)
         && adapter.limits().max_compute_workgroup_storage_size >= 32768
         && tiles.iter().any(|m| {
             (m.m_size, m.n_size, m.k_size) == (16, 16, 16) && (m.ab_type, m.cr_type) == (F16, F16)
@@ -134,12 +134,26 @@ fn has_matrix_units(adapter: &wgpu::Adapter) -> bool {
 }
 
 impl Gpu {
+    /// Open a card with the kernels that were the fastest on it, or all it can run.
     pub fn new(index: Option<usize>) -> Result<Arc<Self>> {
+        Self::open(index, None)
+    }
+
+    pub(crate) fn with(index: Option<usize>, kernels: Kernels) -> Result<Arc<Self>> {
+        Self::open(index, Some(kernels))
+    }
+
+    pub(crate) fn kernels(&self) -> Kernels {
+        Kernels { units: self.matrix_units, wide: self.wide_matrices, lanes: self.lanes }
+    }
+
+    fn open(index: Option<usize>, kernels: Option<Kernels>) -> Result<Arc<Self>> {
         let adapter = adapters()
             .into_iter()
             .nth(index.unwrap_or(0))
             .context("no usable GPU found (Vulkan or Metal is required)")?;
         let info = adapter.get_info();
+        let kernels = kernels.or_else(|| tune::remembered(&info)).unwrap_or(Kernels::ALL).allowed();
         let have = adapter.features();
         let wanted = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
         let limits = adapter.limits();
@@ -149,7 +163,7 @@ impl Gpu {
             info.name
         );
         let units = wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
-        let matrix_units = has_matrix_units(&adapter) && have.contains(units);
+        let matrix_units = kernels.units && has_matrix_units(&adapter) && have.contains(units);
         let wanted_units = if matrix_units { units } else { wgpu::Features::empty() };
         let desc = wgpu::DeviceDescriptor {
             label: Some("kvlm"),
@@ -168,12 +182,11 @@ impl Gpu {
             },
             ..Default::default()
         };
-        // `KVLM_WIDE_MATRICES=0` switches these off, to compare.
         let finished = wgpu::Features::PASSTHROUGH_SHADERS;
         let wide = (matrix_units
             && have.contains(finished)
             && desc.required_limits.max_compute_invocations_per_workgroup >= 256
-            && std::env::var("KVLM_WIDE_MATRICES").as_deref() != Ok("0"))
+            && kernels.wide)
         .then(|| {
             let desc = wgpu::DeviceDescriptor { required_features: desc.required_features | finished, ..desc.clone() };
             wide::open(&adapter, &desc)
@@ -197,8 +210,7 @@ impl Gpu {
             writes: Mutex::default(),
             memory: Mutex::default(),
         };
-        // `KVLM_LANES=0` switches it off, to compare.
-        gpu.lanes = wide_matrices && std::env::var("KVLM_LANES").as_deref() != Ok("0") && lanes::work(&gpu);
+        gpu.lanes = wide_matrices && kernels.lanes && lanes::work(&gpu);
         Ok(Arc::new(gpu))
     }
 

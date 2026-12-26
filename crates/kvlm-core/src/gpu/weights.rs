@@ -78,6 +78,7 @@ impl Layout {
 
 /// Tensors of equal width as one tall matrix, so that one product replaces several. Neighbours
 /// in different layouts end up in separate parts.
+#[derive(Clone)]
 pub struct Stack {
     /// Each part with the output row it starts at.
     pub parts: Vec<(Matrix, u32)>,

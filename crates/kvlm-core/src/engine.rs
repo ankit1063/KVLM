@@ -156,7 +156,7 @@ impl Engine {
         let g = Gguf::open(&opt.model)?;
         let d = opt.draft.as_ref().map(Gguf::open).transpose()?;
         let tokenizer = Arc::new(Tokenizer::from_gguf(&g)?);
-        let gpu = Gpu::new(opt.device)?;
+        let gpu = crate::gpu::tune::open(opt.device, &g)?;
         let model = GpuModel::load(gpu, &g, d.as_ref(), opt.kv, &mut progress)?;
         model.gpu.wait()?;
         let split = match model.first_layer() {
@@ -193,6 +193,10 @@ impl Engine {
     }
     pub fn model(&mut self) -> &mut GpuModel {
         &mut self.model
+    }
+    /// Whether some layers run on the processor.
+    pub fn is_split(&self) -> bool {
+        self.split.is_some()
     }
     pub fn has_draft(&self) -> bool {
         self.model.has_draft()

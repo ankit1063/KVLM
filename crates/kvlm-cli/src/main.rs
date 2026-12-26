@@ -18,7 +18,8 @@ kvlm-cli models                   list the models on this computer, Ollama's inc
 kvlm-cli run [options] <message>  answer one message
 kvlm-cli bench [options] <file>   time every prompt in a file, one per line, \\n for line breaks
 kvlm-cli serve [options]          answer other programs on this computer like Ollama does
-kvlm-cli convert <folder>         shrink a published DFlash 2 or DSpine drafter for the model --model
+kvlm-cli convert <folder>         shrink a published DFlash 2 or DSpine drafter for the model --model,
+                                or a LoopRes model (--model: a Qwen3 for its vocabulary)
 kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model needed
 
   --model <name or file>          a name from `models`, or a GGUF file (default: lfm3:1.7b)
@@ -137,7 +138,7 @@ fn main() -> Result<()> {
             std::fs::create_dir_all(&to)?;
             let to = to.join(format!("{}.gguf", name.context("which folder?")?));
             let model = kvlm_core::gguf::Gguf::open(find(&o)?.path)?;
-            kvlm_core::convert::drafter(from, &to, &model)?;
+            kvlm_core::convert::folder(from, &to, &model)?;
             println!("{}  {:.2} GB", to.display(), std::fs::metadata(&to)?.len() as f64 / 1e9);
             Ok(())
         }

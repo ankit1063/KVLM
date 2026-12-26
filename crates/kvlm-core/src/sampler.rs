@@ -24,6 +24,7 @@ impl SamplingParams {
     pub fn recommended(arch: &str, thinking: bool) -> Self {
         let p = |temperature, top_k, top_p| Self { temperature, top_k, top_p, repeat_penalty: 1.0, seed: 0 };
         match arch {
+            "loopres" => p(0.6, 20, 0.95),
             "qwen3" if thinking => p(0.6, 20, 0.95),
             "qwen3" => p(0.7, 20, 0.8),
             "gemma3" | "muse-glimmer" => p(1.0, 64, 0.95),

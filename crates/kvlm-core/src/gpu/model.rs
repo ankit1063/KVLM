@@ -333,6 +333,7 @@ struct Scratch {
     rope: Buf,
 }
 
+#[derive(Clone)]
 struct LayerWeights {
     kind: LayerKind,
     /// Conv: in_proj. Attention: [q | k | v | gate].
@@ -441,6 +442,8 @@ pub struct GpuModel {
     head: Matrix,
     out_norm: Buf,
     layers: Vec<LayerWeights>,
+    /// For a looped model: the sums of its blocks, and what its averages need.
+    looped: Option<[Buf; 3]>,
     draft: Option<DraftWeights>,
     s: Scratch,
     /// One per target layer: attention keys/values (`Err` holds a conv ring).
@@ -541,7 +544,7 @@ impl GpuModel {
         Ok(n - fit.min(n))
     }
 
-    fn load_unchecked(
+    pub(super) fn load_unchecked(
         gpu: Arc<Gpu>,
         g: &Gguf,
         draft: Option<&Gguf>,
@@ -569,6 +572,12 @@ impl GpuModel {
         progress(1.0 / total);
         let mut layers = Vec::new();
         for (il, &kind) in cfg.layers.iter().enumerate().skip(first) {
+            // Another pass through a layer that is there already.
+            if let Some(known) = cfg.looped.and_then(|_| (first..il).find(|&i| cfg.stored(i) == cfg.stored(il))) {
+                layers.push(LayerWeights::clone(&layers[known - first]));
+                continue;
+            }
+            let il = cfg.stored(il);
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             let (input, output, extra) = if kind == LayerKind::Conv {
                 // [width][tap] -> [tap][width], so one vec4 covers four channels.
@@ -663,7 +672,16 @@ impl GpuModel {
         let visits = (first > 0 && std::env::var("KVLM_VISITS").as_deref() != Ok("0") && Self::takes_visitors(&gpu, &layers)).then(|| Self::prepare_visits(&gpu, &cfg, &layers[0]));
         let normed = cfg.embed_norm && first == 0;
         let norms = || weights::row_scales(&gpu, w, g, "token_embd.weight", cfg.norm_eps);
+        let looped = match &cfg.looped {
+            Some(l) => Some([
+                gpu.storage(MemKind::Scratch, "loop sums", (l.blocks * 2 * MAX_BATCH * cfg.hidden * 4) as u64),
+                weights::floats(&gpu, w, g, &["loop_query.weight".into()])?,
+                weights::floats(&gpu, w, g, &["loop_bias.weight".into()])?,
+            ]),
+            None => None,
+        };
         let mut m = Self {
+            looped,
             first,
             visits,
             guests: vec![],
@@ -1031,6 +1049,36 @@ impl GpuModel {
         }
     }
 
+    /// Adds an update and makes the input of the attention, or of the feed-forward half (`ffn`), of
+    /// pass `il`.
+    fn before_product(&self, il: usize, ffn: bool, post: Option<(u32, Option<&Buf>)>, pre: &Buf) -> Op {
+        let (s, c) = (&self.s, &self.cfg);
+        // The first pass after the loop reads it too, but only before its attention.
+        let looped = c.looped.as_ref().zip(self.looped.as_ref()).filter(|(l, _)| {
+            l.place(il).is_some() || !ffn && il > 0 && l.place(il - 1).is_some()
+        });
+        let Some((l, [slots, queries, biases])) = looped else {
+            return self.norm(post, &s.h, pre, None, c.norm_eps);
+        };
+        let n = (il - l.first) * 2 + ffn as usize;
+        let read = l.read(n);
+        // The sums of the last step but one are not read again.
+        let slot = |(step, block): (usize, usize)| ((step % 2) * l.blocks + block) as u32;
+        let of = if ffn { l.place(il) } else { l.place(il - 1) };
+        let defs = [
+            ("TARGET", of.map_or(0, |(step, block, _)| slot((step, block)) + 1)),
+            ("START", (ffn && of.is_some_and(|p| p.2)) as u32),
+            ("SOURCES", read.sums.len() as u32 + 1),
+            ("SLOTS", read.sums.iter().enumerate().fold(0, |all, (i, &s)| all | slot(s) << (4 * i))),
+            ("OUT", l.place(il).is_none() as u32),
+            ("BATCH", MAX_BATCH as u32),
+            ("EPS_F", c.norm_eps.to_bits()),
+        ];
+        let bufs = [(1, &s.h), (2, &s.xq), (3, &s.xs), (4, pre), (5, &s.y), (6, slots), (7, queries), (8, biases)];
+        let params = [c.hidden as u32, post.map_or(0, |y| y.0), self.x_stride(), n as u32];
+        Op { label: "loop read", dims: Dims::TokensBy(1), scan: None, shapes: single(self.stage(Kernel::LoopRead, &defs, &params, &bufs)) }
+    }
+
     /// Blocks per token in the normalised input of a layer: whole chunks of norm.wgsl.
     fn x_stride(&self) -> u32 {
         (self.cfg.hidden as u32 / 32).next_multiple_of(64)
@@ -1198,7 +1246,7 @@ impl GpuModel {
     /// (Re)build every op list. Runs at load and whenever the caches are reallocated.
     /// One layer, from its normalised input to the raw output of its feed-forward part. Also returns
     /// how many of the ops are needed when only its cache matters.
-    fn layer(&self, l: &LayerWeights, kind: LayerKind, cache: &Result<Cache, Buf>, section: u32) -> (Vec<Op>, usize) {
+    fn layer(&self, il: usize, l: &LayerWeights, kind: LayerKind, cache: &Result<Cache, Buf>, section: u32) -> (Vec<Op>, usize) {
         let (s, c) = (&self.s, &self.cfg);
         let hidden = c.hidden as u32;
         let x = (&s.xq, &s.xs);
@@ -1237,7 +1285,7 @@ impl GpuModel {
         }
         ops.extend(self.products("out proj", &l.output, x, out_stride));
         let post = Some((l.output.rows, l.post_attn.as_ref()));
-        ops.push(self.norm(post, &s.h, &l.ffn_norm, None, c.norm_eps));
+        ops.push(self.before_product(il, true, post, &l.ffn_norm));
         ops.extend(self.products("ffn up", &l.gate_up, x, hb));
         ops.push(self.swiglu(c.ffn, c.activation, l.gate_up.rows, l.gate_up.starts[1]));
         ops.extend(self.products("ffn down", &l.down, x, (c.ffn as u32 / 32).next_multiple_of(64)));
@@ -1288,13 +1336,13 @@ impl GpuModel {
                 g.sections.push((g.target.len(), self.norm(None, &s.h, &l.attn_norm, None, c.norm_eps)));
             }
             let section = g.sections.len() as u32;
-            let (ops, lasting) = self.layer(l, l.kind, &self.caches[i], section);
+            let (ops, lasting) = self.layer(il, l, l.kind, &self.caches[i], section);
             g.lasting = g.target.len() + lasting;
             g.target.extend(ops);
             // The last layer's update is fused with the output norm, which lives in the head lists.
             if let Some(next) = self.layers.get(i + 1) {
                 let post = Some((l.down.rows, l.post_ffn.as_ref()));
-                g.target.push(self.norm(post, &s.h, &next.attn_norm, None, c.norm_eps));
+                g.target.push(self.before_product(il + 1, false, post, &next.attn_norm));
                 if let Some(d) = &self.draft
                     && let Some(slot) = d.cfg.target_layers.iter().position(|&t| t == il + 1)
                 {
@@ -1694,7 +1742,7 @@ impl GpuModel {
 
     /// The first layers of the sections after the first one. See skim.rs.
     fn sections(&self) -> Vec<usize> {
-        if self.first > 0 {
+        if self.first > 0 || self.cfg.looped.is_some() {
             return vec![];
         }
         skim::STEPS.iter().map(|s| (self.layers.len() as f32 * s.depth).round() as usize).collect()

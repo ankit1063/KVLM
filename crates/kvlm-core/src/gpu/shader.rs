@@ -11,6 +11,8 @@ pub enum Kernel {
     Retile,
     Embed,
     Norm,
+    /// What a looped model has in place of the norms inside its loop.
+    LoopRead,
     Capture,
     SwiGlu,
     Conv,
@@ -59,6 +61,7 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
         Kernel::Retile => &[include_str!("wgsl/retile.wgsl")],
         Kernel::Embed => &[WEIGHTS, include_str!("wgsl/embed.wgsl")],
         Kernel::Norm => &[QUANT, include_str!("wgsl/norm.wgsl")],
+        Kernel::LoopRead => &[QUANT, include_str!("wgsl/loopread.wgsl")],
         Kernel::Capture => &[QUANT, include_str!("wgsl/capture.wgsl")],
         Kernel::SwiGlu => &[QUANT, include_str!("wgsl/swiglu.wgsl")],
         Kernel::Conv => &[QUANT, include_str!("wgsl/conv.wgsl")],

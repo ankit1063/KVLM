@@ -6,6 +6,7 @@ use kvlm_core::{
     chat::{Message, Role, Thinks, split_reply},
     fetch,
     library::{self, Facts},
+    memory::{self, Memory},
 };
 use rune::{TextEdit, Waker};
 use rune_kit::SelectState;
@@ -33,6 +34,8 @@ pub enum Stage {
 
 pub struct Turn {
     pub user: String,
+    /// Facts from earlier chats that went to the model with it.
+    pub recalled: String,
     /// Raw output, reasoning included.
     pub raw: String,
     pub thinking: bool,
@@ -81,6 +84,10 @@ pub struct App {
     pub kv: KvPrecision,
     /// Let looped networks answer puzzles.
     pub solvers: bool,
+    /// What KVLM knows about the user. `None` if the file cannot be read.
+    pub memory: Option<Memory>,
+    /// Use the memory, and add to it.
+    pub remember: bool,
     pub busy: bool,
     /// A looped network is at work.
     pub solving: bool,
@@ -116,6 +123,8 @@ impl App {
             speculation: Speculation::Adaptive,
             kv: KvPrecision::default(),
             solvers: true,
+            memory: Memory::open(&memory::default_path()).ok(),
+            remember: true,
             busy: false,
             solving: false,
             prompt: None,
@@ -210,7 +219,7 @@ impl App {
     fn messages(&self, text: &str) -> (Vec<Message>, bool) {
         let mut messages = vec![];
         for t in self.turns.iter().filter(|t| t.error.is_none()) {
-            messages.push(Message::new(Role::User, t.user.as_str()));
+            messages.push(Message::new(Role::User, format!("{}{}", t.user, t.recalled)));
             messages.push(Message::new(Role::Assistant, t.parts().1.unwrap_or_default().trim_end()));
         }
         messages.push(Message::new(Role::User, text));
@@ -233,9 +242,12 @@ impl App {
     }
 
     pub fn ask(&mut self, text: String) {
-        let (messages, thinking) = self.messages(&text);
+        let memory = self.memory.as_mut().filter(|_| self.remember);
+        let recalled = memory.and_then(|m| m.recall(&text)).unwrap_or_default();
+        let (messages, thinking) = self.messages(&format!("{text}{recalled}"));
         self.turns.push(Turn {
             user: text,
+            recalled,
             raw: String::new(),
             thinking,
             thought_tokens: 0,
@@ -328,10 +340,22 @@ impl App {
             }
             Update::Done(stats) => {
                 self.finish();
+                let whole = stats.stop != StopReason::Cancelled;
                 if let Some(t) = self.turns.last_mut() {
                     t.stats = stats.clone();
+                    let text = t.user.clone();
+                    if whole && self.remember && self.memory.is_some() && !memory::told(&text).is_empty() {
+                        let (messages, thinking) = self.messages("");
+                        self.send(Command::Remember { text, messages, thinking });
+                    }
                 }
                 self.stats = stats;
+            }
+            Update::Learned(facts) => {
+                if let Some(m) = self.memory.as_mut().filter(|_| self.remember) {
+                    // If the disk is full, the facts last until the app closes.
+                    let _ = m.learn(facts);
+                }
             }
             Update::Failed(e) => {
                 self.finish();

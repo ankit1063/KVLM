@@ -27,6 +27,7 @@ pub mod gguf;
 pub mod gpu;
 pub mod library;
 pub mod looped;
+pub mod memory;
 pub mod prompts;
 pub mod reference;
 pub mod sampler;

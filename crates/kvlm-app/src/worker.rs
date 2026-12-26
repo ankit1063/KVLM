@@ -7,6 +7,7 @@ use kvlm_core::{
     gpu::MemoryUse,
     library::{self, Facts},
     looped::{Puzzle, Solution},
+    memory::{self, Fact},
     tokenizer::Reader,
 };
 use std::{
@@ -26,6 +27,9 @@ pub enum Command {
     Generate { messages: Vec<Message>, thinking: bool, solvers: bool, params: GenParams },
     /// Read a conversation whose last message is still being typed.
     ReadAhead { messages: Vec<Message>, thinking: bool },
+    /// Note what the user said about themselves in `text`, then read the conversation again, so
+    /// that the next reply starts as fast as ever.
+    Remember { text: String, messages: Vec<Message>, thinking: bool },
     Reset,
 }
 
@@ -45,6 +49,7 @@ pub enum Update {
     Tokens { text: String, gained: usize, drafted: bool, stats: GenStats },
     Done(GenStats),
     Failed(String),
+    Learned(Vec<Fact>),
 }
 
 /// The UI's end of the engine thread.
@@ -178,6 +183,19 @@ fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, waiting: &Ato
             if let Some(e) = engine.as_mut().filter(|_| alone()) {
                 // Nothing depends on it: if it fails, the question reports why.
                 let _ = settled_prompt(&e.tokenizer, &messages, thinking).and_then(|text| e.read_ahead(&text, alone));
+            }
+        }
+        Command::Remember { text, messages, thinking } => {
+            let alone = || waiting.load(Ordering::Relaxed) == 0;
+            // With layers on the processor this would keep the computer busy for long.
+            if let Some(e) = engine.as_mut().filter(|e| alone() && !e.is_split()) {
+                // Nothing depends on it, so a failure does not matter.
+                if let Ok(facts) = memory::notice(e, &text, alone) {
+                    if !facts.is_empty() {
+                        send(Update::Learned(facts));
+                    }
+                    let _ = settled_prompt(&e.tokenizer, &messages, thinking).and_then(|text| e.read_ahead(&text, alone));
+                }
             }
         }
         Command::Reset => {

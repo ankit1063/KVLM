@@ -72,7 +72,7 @@ impl GpuModel {
     pub(super) fn visit_ops(&self, kind: LayerKind, cache: &Result<Cache, Buf>) -> Vec<Op> {
         let (s, c, l) = (&self.s, &self.cfg, &self.layers[0]);
         let mut ops = vec![self.norm(None, &s.h, &l.attn_norm, None, c.norm_eps)];
-        ops.extend(self.layer(l, kind, cache, 0).0);
+        ops.extend(self.layer(0, l, kind, cache, 0).0);
         // Adds the output of the layer to the residual. The norm that comes with it is not needed.
         ops.push(self.norm(Some((l.down.rows, l.post_ffn.as_ref())), &s.h, &l.attn_norm, None, c.norm_eps));
         ops
