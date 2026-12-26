@@ -145,7 +145,8 @@ fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, waiting: &Ato
                         drafter: e.has_draft(),
                         memory: e.gpu().memory(),
                     });
-                    *engine = Some(e);
+                    // Only for speed, so a failure here does not matter.
+                    let _ = engine.insert(e).warm_up(|| waiting.load(Ordering::Relaxed) == 0);
                 }
                 Err(e) => send(Update::LoadFailed(format!("{e:#}"))),
             }

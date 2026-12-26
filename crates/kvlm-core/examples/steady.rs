@@ -23,12 +23,22 @@ fn main() -> anyhow::Result<()> {
     m.reserve(past + 256)?;
     let pass = Pass::Prompt { n: batch, sample: false };
     let mut all = vec![];
+    let mut pause = std::env::var("PAUSE").ok().and_then(|p| {
+        let (at, rest) = p.split_once(':')?;
+        Some((at.parse::<f64>().ok()?, rest.parse::<f64>().ok()?))
+    });
     let start = Instant::now();
     let began = std::time::SystemTime::now();
     let idle: f64 = a.get(3).map_or(0.0, |s| s.parse().unwrap());
     while start.elapsed().as_secs_f64() < seconds {
         if all.len() == 1 {
             std::thread::sleep(std::time::Duration::from_secs_f64(idle));
+        }
+        // `PAUSE=8:10` rests for 10 seconds after 8 seconds.
+        if let Some((at, rest)) = pause.filter(|p| start.elapsed().as_secs_f64() > p.0) {
+            std::thread::sleep(std::time::Duration::from_secs_f64(rest));
+            println!("paused at {at} s for {rest} s");
+            pause = None;
         }
         m.write_state(StateHead { past: past as u32, n: batch as u32, penalty: 1.0, ..Default::default() }, &vec![5; batch]);
         let t = Instant::now();
@@ -48,6 +58,19 @@ fn main() -> anyhow::Result<()> {
         if level != last {
             println!("{} {at:7.2} s, step {i:5}  {gpu:7.1} ms on the GPU, {wall:7.1} in all, {level}x", clock(began, *at));
             last = level;
+        }
+    }
+    // One digit per layer: how many times slower than usual.
+    if std::env::var("LAYERS").is_ok() {
+        let usual = &all.iter().find(|x| x.1 <= normal).unwrap().3;
+        for (at, gpu, _, ks) in all.iter().filter(|x| x.1 > 1.3 * normal).take(12) {
+            println!("{at:.2} s, {gpu:.0} ms");
+            let mut rows: BTreeMap<String, String> = BTreeMap::new();
+            for (k, u) in ks.iter().zip(usual) {
+                let times = (k.1 / u.1.max(1.0)).round().min(9.0) as u32;
+                *rows.entry(k.0.to_string()).or_default() += &times.to_string();
+            }
+            rows.iter().for_each(|(l, r)| println!("  {l:<14} {r}"));
         }
     }
     let mean = |slow: bool| {

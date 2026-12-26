@@ -222,6 +222,8 @@ fn bench(o: &Options) -> Result<()> {
     // Let the GPU reach its working clock and compile every shader before timing.
     let warm = build_prompt(&e.tokenizer, &[Message::new(Role::User, "Count from one to fifty.")], true)?;
     e.generate(&warm, &params, |_| true)?;
+    e.reset();
+    e.warm_up(|| true)?;
     println!("prompt\trun\tprompt_tokens\tprompt_seconds\tgenerated\tdecode_seconds\ttokens_per_round");
     for (i, p) in prompts.lines().filter(|l| !l.trim().is_empty()).enumerate() {
         let ids = build_prompt(&e.tokenizer, &[Message::new(Role::User, p.replace("\\n", "\n"))], o.thinking)?;

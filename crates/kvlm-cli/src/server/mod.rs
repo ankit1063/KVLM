@@ -24,7 +24,10 @@ use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tools::{Call, Style, Tools};
@@ -45,6 +48,8 @@ pub struct Settings {
 
 struct Server {
     engine: Mutex<Option<(PathBuf, Engine)>>,
+    /// How many requests want the engine now.
+    waiting: AtomicUsize,
     /// The loaded model and its GPU, readable while the engine is busy.
     loaded: Mutex<Option<(Model, Arc<Gpu>)>>,
     /// What is known about each file. `None` for those that KVLM cannot run.
@@ -80,12 +85,20 @@ pub fn serve(listener: TcpListener, settings: Settings) -> Result<()> {
     let first = settings.model.clone();
     let server = Arc::new(Server {
         engine: Mutex::new(None),
+        waiting: AtomicUsize::new(0),
         loaded: Mutex::new(None),
         facts: Mutex::default(),
         settings,
     });
     drop(server.engine(&first)?);
     eprintln!("KVLM answers like Ollama at http://{at}. {} is loaded. Press Ctrl+C to stop.", first.name);
+    let free = server.clone();
+    std::thread::spawn(move || {
+        if let Some((_, e)) = lock(&free.engine).as_mut() {
+            // Only for speed, so a failure here does not matter.
+            let _ = e.warm_up(|| free.waiting.load(Ordering::Relaxed) == 0);
+        }
+    });
     for stream in listener.incoming().flatten() {
         let server = server.clone();
         std::thread::spawn(move || {
@@ -204,7 +217,9 @@ impl Server {
 
     /// The engine with this model in it, once it is free.
     fn engine(&self, m: &Model) -> Result<MutexGuard<'_, Option<(PathBuf, Engine)>>> {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         let mut e = lock(&self.engine);
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
         if e.as_ref().is_none_or(|(path, _)| *path != m.path) {
             // Free the old model first: both may not fit in GPU memory together.
             self.unload(&mut e);

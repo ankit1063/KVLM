@@ -331,6 +331,37 @@ impl Engine {
         self.saved.is_some() && self.model.rolls() && self.early == 0
     }
 
+    /// Call this in free time after loading, until `go_on` says that there is something to do.
+    ///
+    /// Once per start, after about two seconds of reading, NVIDIA's driver makes the busiest
+    /// kernels run 5 to 20 times slower for a while; a fresh copy of the same kernels is fast at
+    /// once. So this reads a made-up text until that has happened. Returns whether it has.
+    pub fn warm_up(&mut self, mut go_on: impl FnMut() -> bool) -> Result<bool> {
+        if !self.model.gpu.wide_matrices || self.split.is_some() || !self.cached.is_empty() {
+            return Ok(false);
+        }
+        let begin = Instant::now();
+        let places = (self.model.capacity() / MAX_BATCH - 1).max(1);
+        let (mut best, mut slow, mut normal) = (f64::MAX, false, 0);
+        for i in 0.. {
+            // It usually takes 2 to 5 seconds of work.
+            let enough = begin.elapsed().as_secs_f64() > if slow { 15.0 } else { 6.0 };
+            if enough || normal == 12 || !go_on() {
+                break;
+            }
+            let t = Instant::now();
+            self.start(i % places * MAX_BATCH, &[0; MAX_BATCH], 1.0)?;
+            self.submit(Pass::Prompt { n: MAX_BATCH, sample: false });
+            self.model.gpu.wait()?;
+            let t = t.elapsed().as_secs_f64();
+            best = best.min(t);
+            slow |= t > 2.5 * best;
+            normal = if slow && t < 1.4 * best { normal + 1 } else { 0 };
+        }
+        self.reset();
+        Ok(normal == 12)
+    }
+
     /// Read a text whose question is still being typed, so that [`Engine::generate`] finds it in
     /// the caches. `go_on` is asked before every block; whatever was read by then stays.
     /// Returns the number of tokens read.
