@@ -302,26 +302,27 @@ fn pack(gpu: &Arc<Gpu>, kind: MemKind, name: &str, layout: Layout, blocks: usize
     }
 }
 
-/// Upload a lookup table with 256 values per row as 64 words of `i8`, then 8 `f16` scales.
-pub fn q8_table(gpu: &Arc<Gpu>, kind: MemKind, g: &Gguf, name: &str) -> Result<Buf> {
+/// Upload a lookup table. A row is its values as `i8`, then one `f16` scale for every 32 of them.
+pub fn q8_table(gpu: &Arc<Gpu>, kind: MemKind, g: &Gguf, name: &str, cols: usize) -> Result<Buf> {
     let (t, data) = g.tensor(name)?;
-    ensure!(t.cols == 256, "{name}: expected a table with rows of 256 values");
-    let mut out = vec![0u8; t.rows * 272];
+    ensure!(t.cols == cols && cols % 64 == 0, "{name}: expected a table with rows of {cols} values");
+    let size = cols + cols / 16;
+    let mut out = vec![0u8; t.rows * size];
     let stride = t.dtype.row_bytes(t.cols);
-    out.par_chunks_exact_mut(272).zip(data.par_chunks_exact(stride)).for_each(|(dst, row)| {
+    out.par_chunks_exact_mut(size).zip(data.par_chunks_exact(stride)).for_each(|(dst, row)| {
         if t.dtype != DType::Q8_0 {
-            let mut v = [0.0; 256];
+            let mut v = vec![0.0; cols];
             dequantize(t.dtype, row, &mut v);
             for (b, v) in v.chunks_exact(32).enumerate() {
                 let (step, codes) = to_bytes(v);
-                dst[256 + b * 2..][..2].copy_from_slice(&step.to_le_bytes());
+                dst[cols + b * 2..][..2].copy_from_slice(&step.to_le_bytes());
                 dst[b * 32..][..32].copy_from_slice(&codes);
             }
             return;
         }
         for (b, src) in row.chunks_exact(34).enumerate() {
             dst[b * 32..][..32].copy_from_slice(&src[2..]);
-            dst[256 + b * 2..][..2].copy_from_slice(&src[..2]);
+            dst[cols + b * 2..][..2].copy_from_slice(&src[..2]);
         }
     });
     Ok(gpu.upload(kind, name, &out))

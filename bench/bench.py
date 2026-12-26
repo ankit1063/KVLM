@@ -36,7 +36,10 @@ def kvlm(model, plain, file, runs, most):
     think = [] if model == LFM else ["--no-think"]
     command = [CLI, "bench", str(file), "--model", model, *think, "--draft", "off" if plain else "adaptive",
                "--runs", str(runs), "--max", str(most)]
-    out = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    done = subprocess.run(command, capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit(f"KVLM stopped: {done.stderr.strip()[-2000:]}")
+    out = done.stdout
     rows = [line.split("\t") for line in out.splitlines()[1:]]
     return [(int(r[0]), int(r[2]), float(r[3]), int(r[4]), float(r[5])) for r in rows]
 

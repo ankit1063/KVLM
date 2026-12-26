@@ -1,7 +1,7 @@
 //! Typed hyper-parameters, validated once at load time.
 
 use crate::gguf::{Gguf, Value};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashSet;
 
 /// What a decoder layer does with its normalised input.
@@ -282,7 +282,16 @@ impl AttnShape {
     }
 }
 
-/// DFlash 2 block-diffusion drafter.
+/// How the places of a drafted block learn about each other, besides attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mixing {
+    /// DFlash 2: convolutions around both halves of a layer, then a score for pairs of tokens.
+    Convolutions,
+    /// DSpine: each place sends a message to the next after every layer, and attention looks back only.
+    Bridge,
+}
+
+/// A drafter that proposes a whole block at once.
 #[derive(Clone, Debug)]
 pub struct DraftConfig {
     pub hidden: usize,
@@ -295,6 +304,8 @@ pub struct DraftConfig {
     pub window: Option<usize>,
     /// Tokens per block, including the already verified anchor.
     pub block: usize,
+    pub mixing: Mixing,
+    /// Zero without convolutions.
     pub conv_kernel: usize,
     pub conv_group: usize,
     pub rank: usize,
@@ -307,28 +318,38 @@ pub struct DraftConfig {
 impl DraftConfig {
     pub fn from_gguf(g: &Gguf, target: &ModelConfig) -> Result<Self> {
         let arch = g.get("general.architecture")?.as_str().unwrap_or_default();
-        ensure!(arch == "dflash", "the draft file has architecture '{arch}', expected 'dflash'");
-        ensure!(g.tensors.contains_key("selector_hidden.weight"), "this is a DFlash 1 drafter; KVLM needs DFlash 2");
-        let u = |k: &str| g.usize(&format!("dflash.{k}"));
+        let mixing = match arch {
+            "dflash" => Mixing::Convolutions,
+            "dspine" => Mixing::Bridge,
+            _ => bail!("the draft file has architecture '{arch}', expected 'dflash' or 'dspine'"),
+        };
+        let convolutions = mixing == Mixing::Convolutions;
+        ensure!(
+            !convolutions || g.tensors.contains_key("selector_hidden.weight"),
+            "this is a DFlash 1 drafter; KVLM needs DFlash 2"
+        );
+        let u = |k: &str| g.usize(&format!("{arch}.{k}"));
+        let only = |k: &str| if convolutions { u(k) } else { Ok(0) };
         let cfg = Self {
             hidden: u("embedding_length")?,
             ffn: u("feed_forward_length")?,
             layers: u("block_count")?,
-            norm_eps: g.f32("dflash.attention.layer_norm_rms_epsilon")?,
+            norm_eps: g.f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))?,
             attn: AttnShape {
                 heads: u("attention.head_count")?,
                 kv_heads: u("attention.head_count_kv")?,
                 head_dim: u("attention.key_length")?,
             },
-            rope_base: g.f32("dflash.rope.freq_base")?,
+            rope_base: g.f32(&format!("{arch}.rope.freq_base"))?,
             window: u("attention.sliding_window").ok().filter(|&w| w > 0),
             block: u("block_size")?,
-            conv_kernel: u("conv_kernel_size")?,
-            conv_group: u("conv_group_size")?,
-            rank: u("selector_rank")?,
+            mixing,
+            conv_kernel: only("conv_kernel_size")?,
+            conv_group: only("conv_group_size")?,
+            rank: only("selector_rank")?,
             top_k: u("selector_top_k")?,
             target_layers: g
-                .get("dflash.target_layers")?
+                .get(&format!("{arch}.target_layers"))?
                 .as_array()
                 .context("target_layers is not a list")?
                 .iter()

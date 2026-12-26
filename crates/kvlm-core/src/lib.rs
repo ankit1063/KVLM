@@ -6,6 +6,7 @@
 //! * [`tokenizer`] byte-level BPE and SentencePiece with special tokens, plus streaming decode
 //! * [`config`]    typed hyper-parameters for the target model and its drafter
 //! * [`reference`] slow, simple CPU forward pass: the correctness oracle for the GPU
+//! * [`convert`]   makes small GGUF files of published drafters
 //! * [`cpu`]       matrix products and whole layers on the processor, for models that exceed the GPU
 //! * [`gpu`]       wgpu device, WGSL kernels and the GPU model graph
 //! * [`sampler`]   temperature / top-k / top-p / repetition penalty
@@ -19,6 +20,7 @@
 pub mod fetch;
 pub mod chat;
 pub mod config;
+pub mod convert;
 pub mod cpu;
 pub mod engine;
 pub mod gguf;

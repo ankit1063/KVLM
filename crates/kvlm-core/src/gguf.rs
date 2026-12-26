@@ -172,6 +172,27 @@ impl<'a> Cursor<'a> {
 }
 
 impl Gguf {
+    /// What a file says about itself before its vocabulary, which takes long to read.
+    pub fn peek(path: &Path) -> Result<HashMap<String, Value>> {
+        let file = File::open(path)?;
+        // SAFETY: as in `open`.
+        let map = unsafe { Mmap::map(&file)? };
+        let mut c = Cursor { data: &map, pos: 0 };
+        ensure!(c.take(4)? == b"GGUF", "{} is not a GGUF file", path.display());
+        c.u32()?;
+        let (_, n_meta) = (c.u64()?, c.u64()?);
+        let mut meta = HashMap::new();
+        for _ in 0..n_meta {
+            let key = c.string()?;
+            if key.starts_with("tokenizer.") {
+                break;
+            }
+            let ty = c.u32()?;
+            meta.insert(key, c.value(ty, 0)?);
+        }
+        Ok(meta)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;

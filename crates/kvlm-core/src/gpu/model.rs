@@ -8,7 +8,7 @@ use super::shader::Kernel;
 use super::weights::{self, Matrix, Stack};
 use super::{Buf, Gpu, MemKind};
 use crate::{cpu, skim};
-use crate::config::{Activation, DraftConfig, Gate, LayerKind, ModelConfig, rope_freqs};
+use crate::config::{Activation, DraftConfig, Gate, LayerKind, Mixing, ModelConfig, rope_freqs};
 use crate::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
@@ -350,13 +350,25 @@ struct DraftLayer {
     output: Matrix,
     gate_up: Matrix,
     down: Matrix,
-    attn_conv: Matrix,
-    ffn_conv: Matrix,
     attn_norm: Buf,
     ffn_norm: Buf,
     qk_norm: Buf,
-    attn_base: Buf,
-    ffn_base: Buf,
+    mix: LayerMix,
+}
+
+/// What a layer of the drafter has for [`Mixing`].
+enum LayerMix {
+    /// For each half of the layer the matrix that predicts the kernels, and what is added to them.
+    Convolutions { attn: Matrix, attn_base: Buf, ffn: Matrix, ffn_base: Buf },
+    Bridge { read: Matrix, write: Matrix },
+}
+
+/// What all layers share for it, and scratch.
+enum Mix {
+    /// The selector with its tables, then float layer input, conv weights and selector gate.
+    Convolutions { gate: Matrix, pred: Buf, succ: Buf, xf: Buf, dynamic: Buf, sel_gate: Buf },
+    /// See bridge.wgsl and chain.wgsl.
+    Bridge { message: Matrix, bias: Buf, tokens: Buf, words: Buf, ones: Buf, kept: Buf },
 }
 
 struct DraftWeights {
@@ -365,15 +377,10 @@ struct DraftWeights {
     fc: Matrix,
     fc_norm: Buf,
     out_norm: Buf,
-    gate: Matrix,
-    pred: Buf,
-    succ: Buf,
-    /// Extra scratch: captured features, float layer input, conv weights, selector gate, scores.
+    mix: Mix,
+    /// Extra scratch: captured features and pair scores.
     feat_q: Buf,
     feat_s: Buf,
-    xf: Buf,
-    dynamic: Buf,
-    sel_gate: Buf,
     score: Buf,
 }
 
@@ -1374,58 +1381,48 @@ impl GpuModel {
             }
 
             // The block itself.
-            let conv = |side: u32, base: &Buf, pre: Option<&Buf>| {
-                let mut bufs = vec![(2, &d.dynamic), (3, base), (4, &s.xq), (5, &s.xs)];
-                bufs.push((1, if side == 0 { &d.xf } else { &s.y }));
-                if let Some(pre) = pre {
-                    bufs.extend([(6, &s.h), (7, pre), (8, &d.xf)]);
-                }
-                Op {
-                    label: "draft conv",
-                    dims: Dims::TokensBy(1),
-                    scan: None,
-                    shapes: single(self.stage(
-                        Kernel::DynConv,
-                        &[("SIDE", side), ("EPS_F", eps.to_bits()), ("CHUNKS", hidden.div_ceil(2048))],
-                        &[hidden, hidden, hb, d.layers[0].attn_conv.groups * 32],
-                        &bufs,
-                    )),
-                }
-            };
             g.draft.extend(embed(Some(d.cfg.mask_token)));
-            g.draft.push(self.norm(None, &s.h, &d.layers[0].attn_norm, Some(&d.xf), eps));
+            let xf = if let Mix::Convolutions { xf, .. } = &d.mix { Some(xf) } else { None };
+            g.draft.push(self.norm(None, &s.h, &d.layers[0].attn_norm, xf, eps));
             for (il, (l, cache)) in d.layers.iter().zip(&self.draft_caches).enumerate() {
-                let dynamic = |m| self.matmul("draft dyn", m, all(m), x, hb, &d.dynamic, None);
-                g.draft.push(dynamic(&l.attn_conv));
-                g.draft.push(conv(0, &l.attn_base, None));
+                let next = d.layers.get(il + 1).map_or(&d.out_norm, |n| &n.attn_norm);
+                let [before_attn, after_attn, before_ffn, after_ffn] = self.draft_mixing(d, l, next, il + 1 == d.layers.len());
+                g.draft.extend(before_attn);
                 g.draft.push(self.matmul("draft qkv", &l.qkv, all(&l.qkv), x, hb, &s.y, None));
                 let at = (l.qkv.groups * 32, h * 128, (h + kvh) * 128);
                 g.draft.push(self.heads(cache, Some(&l.qk_norm), h, kvh, at, 2, eps, 0));
-                g.draft.push(self.attention(cache, h, kvh, d.cfg.window.map_or(u32::MAX, |w| w as u32), None, block, 0));
+                let window = d.cfg.window.map_or(u32::MAX, |w| w as u32);
+                // With the block's size, all of it sees all of it.
+                let seen = if d.cfg.mixing == Mixing::Bridge { 0 } else { block };
+                g.draft.push(self.attention(cache, h, kvh, window, None, seen, 0));
                 g.draft.push(self.matmul("draft out", &l.output, all(&l.output), x, hb, &s.y, None));
-                g.draft.push(conv(1, &l.attn_base, Some(&l.ffn_norm)));
-                g.draft.push(dynamic(&l.ffn_conv));
-                g.draft.push(conv(0, &l.ffn_base, None));
+                g.draft.extend(after_attn);
+                g.draft.extend(before_ffn);
                 g.draft.push(self.matmul("draft up", &l.gate_up, all(&l.gate_up), x, hb, &s.y, None));
                 g.draft.push(self.swiglu(d.cfg.ffn, Activation::Silu, l.gate_up.groups * 32, d.cfg.ffn as u32));
                 g.draft.push(self.matmul("draft down", &l.down, all(&l.down), x, ffn_blocks(d.cfg.ffn), &s.y, None));
-                let next = d.layers.get(il + 1).map_or(&d.out_norm, |n| &n.attn_norm);
-                g.draft.push(conv(1, &l.ffn_base, Some(next)));
+                g.draft.extend(after_ffn);
             }
             g.draft.push(head(&s.no_seen));
-            g.draft.push(self.matmul("draft gate", &d.gate, all(&d.gate), x, hb, &d.sel_gate, None));
-            g.draft.push(topk(d.cfg.top_k as u32));
-            g.draft.push(Op {
+            let pairs = |kernel, groups, bufs: &[(u32, &Buf)]| Op {
                 label: "select",
-                dims: Dims::Fixed(block - 1),
+                dims: Dims::Fixed(groups),
                 scan: None,
-                shapes: single(self.stage(
-                    Kernel::Select,
-                    &[],
-                    &[],
-                    &[(0, &d.pred), (1, &d.succ), (2, &d.sel_gate), (3, &s.cand), (4, &s.state), (5, &d.score)],
-                )),
-            });
+                shapes: single(self.stage(kernel, &[], &[], bufs)),
+            };
+            match &d.mix {
+                Mix::Convolutions { gate, pred, succ, sel_gate, .. } => {
+                    g.draft.push(self.matmul("draft gate", gate, all(gate), x, hb, sel_gate, None));
+                    g.draft.push(topk(d.cfg.top_k as u32));
+                    let bufs = [(0, pred), (1, succ), (2, sel_gate), (3, &s.cand), (4, &s.state), (5, &d.score)];
+                    g.draft.push(pairs(Kernel::Select, block - 1, &bufs));
+                }
+                Mix::Bridge { bias, tokens, words, kept, .. } => {
+                    g.draft.push(topk(d.cfg.top_k as u32));
+                    let bufs = [(0, tokens), (1, words), (2, kept), (3, &s.cand), (4, &s.state), (5, &d.score), (6, bias)];
+                    g.draft.push(pairs(Kernel::Chain, (block - 1) * d.cfg.top_k as u32, &bufs));
+                }
+            }
             g.draft.push(Op {
                 label: "walk",
                 dims: Dims::Fixed(1),
@@ -1441,6 +1438,64 @@ impl GpuModel {
         let kinds = [LayerKind::Full, LayerKind::Sliding];
         g.visits = self.guests.iter().zip(kinds).map(|(c, kind)| self.visit_ops(kind, c)).collect();
         self.graph = g;
+    }
+
+    /// What comes before and after both halves of layer `l` of the drafter. The part after a half also
+    /// adds its result to the residual and prepares the input of what follows, normalised with `next`
+    /// at the end of the layer.
+    fn draft_mixing(&self, d: &DraftWeights, l: &DraftLayer, next: &Buf, last: bool) -> [Vec<Op>; 4] {
+        let s = &self.s;
+        let (hidden, eps) = (d.cfg.hidden as u32, d.cfg.norm_eps);
+        let (x, hb) = ((&s.xq, &s.xs), self.x_stride());
+        let op = |label, stage| Op { label, dims: Dims::TokensBy(1), scan: None, shapes: single(stage) };
+        let chunks = ("CHUNKS", hidden.div_ceil(2048));
+        match (&d.mix, &l.mix) {
+            (Mix::Convolutions { xf, dynamic, .. }, LayerMix::Convolutions { attn, attn_base, ffn, ffn_base }) => {
+                let predict = |m: &Matrix| self.matmul("draft dyn", m, 0..m.groups, x, hb, dynamic, None);
+                let conv = |side: u32, base: &Buf, pre: Option<&Buf>| {
+                    let mut bufs = vec![(2, dynamic), (3, base), (4, &s.xq), (5, &s.xs)];
+                    bufs.push((1, if side == 0 { xf } else { &s.y }));
+                    if let Some(pre) = pre {
+                        bufs.extend([(6, &s.h), (7, pre), (8, xf)]);
+                    }
+                    let defs = [("SIDE", side), ("EPS_F", eps.to_bits()), chunks];
+                    op("draft conv", self.stage(Kernel::DynConv, &defs, &[hidden, hidden, hb, attn.groups * 32], &bufs))
+                };
+                [
+                    vec![predict(attn), conv(0, attn_base, None)],
+                    vec![conv(1, attn_base, Some(&l.ffn_norm))],
+                    vec![predict(ffn), conv(0, ffn_base, None)],
+                    vec![conv(1, ffn_base, Some(next))],
+                ]
+            }
+            (Mix::Bridge { message, bias, tokens, ones, kept, .. }, LayerMix::Bridge { read, write }) => {
+                // Codes and messages have at most 2048 values.
+                let narrow = 64;
+                let stage = |stage: u32, from: &Matrix, x_stride: u32, bufs: &[(u32, &Buf)]| {
+                    let keep = last && stage > 0;
+                    let mut bufs = [&[(1, &s.y), (2, &s.xq), (3, &s.xs)][..], bufs].concat();
+                    bufs.extend(keep.then_some((7, kept)));
+                    let defs = [("STAGE", stage), ("KEEP", keep as u32), ("EPS_F", eps.to_bits()), chunks];
+                    op("draft bridge", self.stage(Kernel::Bridge, &defs, &[hidden, from.groups * 32, x_stride, 0], &bufs))
+                };
+                let product = |m: &Matrix, x_stride| self.matmul("draft bridge", m, 0..m.groups, x, x_stride, &s.y, None);
+                [
+                    vec![],
+                    vec![self.norm(Some((l.output.groups * 32, None)), &s.h, &l.ffn_norm, None, eps)],
+                    vec![],
+                    vec![
+                        self.norm(Some((l.down.groups * 32, None)), &s.h, ones, None, 1e-12),
+                        product(read, hb),
+                        stage(0, read, narrow, &[]),
+                        product(message, narrow),
+                        stage(1, message, narrow, &[(4, bias), (5, tokens), (6, &s.state)]),
+                        product(write, narrow),
+                        stage(2, write, hb, &[(4, &s.h), (5, next)]),
+                    ],
+                ]
+            }
+            _ => unreachable!("all parts of a drafter have one design"),
+        }
     }
 
     // ---- execution ----------------------------------------------------------------------
@@ -1838,6 +1893,14 @@ impl GpuModel {
         Ok(pairs.chunks_exact(TOP_K).map(|r| r.iter().map(|p| (p[1], f32::from_bits(p[0]))).collect()).collect())
     }
 
+    /// Developer hook: the drafter's scores, `[place][candidate before][candidate]`.
+    #[doc(hidden)]
+    pub fn read_pair_scores(&self) -> Result<Vec<f32>> {
+        let Some(d) = &self.draft else { return Ok(vec![]) };
+        let raw = self.read(d.score.raw(), 0, (d.cfg.block * 256 * 4) as u64)?;
+        Ok(bytemuck::cast_slice(&raw).to_vec())
+    }
+
     /// Read the drafted tokens and the candidates of one step in a single round trip.
     pub fn read_step(&self, rows: usize) -> Result<(StateHead, Vec<u32>, Vec<Vec<(u32, f32)>>)> {
         let d = &self.gpu.device;
@@ -1934,8 +1997,8 @@ impl DraftWeights {
     fn load(gpu: &Arc<Gpu>, g: &Gguf, target: &ModelConfig) -> Result<Self> {
         let cfg = DraftConfig::from_gguf(g, target)?;
         ensure!(
-            cfg.conv_kernel == 2 && cfg.conv_group == 16 && cfg.rank == 256 && cfg.top_k == 16,
-            "this DFlash 2 drafter uses a layout KVLM does not know"
+            cfg.top_k == 16 && (cfg.mixing == Mixing::Bridge || cfg.conv_kernel == 2 && cfg.conv_group == 16 && cfg.rank == 256),
+            "this drafter uses a layout KVLM does not know"
         );
         let w = MemKind::DraftWeights;
         let stack = |names: &[String]| weights::stack(gpu, w, g, names)?.single();
@@ -1948,30 +2011,58 @@ impl DraftWeights {
                     output: stack(&[n("attn_output")])?,
                     gate_up: stack(&[n("ffn_gate"), n("ffn_up")])?,
                     down: stack(&[n("ffn_down")])?,
-                    attn_conv: stack(&[n("attn_conv_proj")])?,
-                    ffn_conv: stack(&[n("ffn_conv_proj")])?,
                     attn_norm: one(n("attn_norm"))?,
                     ffn_norm: one(n("ffn_norm"))?,
                     qk_norm: weights::floats(gpu, w, g, &[n("attn_q_norm"), n("attn_k_norm")])?,
-                    attn_base: one(format!("blk.{il}.attn_conv_base"))?,
-                    ffn_base: one(format!("blk.{il}.ffn_conv_base"))?,
+                    mix: match cfg.mixing {
+                        Mixing::Convolutions => LayerMix::Convolutions {
+                            attn: stack(&[n("attn_conv_proj")])?,
+                            attn_base: one(format!("blk.{il}.attn_conv_base"))?,
+                            ffn: stack(&[n("ffn_conv_proj")])?,
+                            ffn_base: one(format!("blk.{il}.ffn_conv_base"))?,
+                        },
+                        Mixing::Bridge => {
+                            LayerMix::Bridge { read: stack(&[n("bridge_read")])?, write: stack(&[n("bridge_write")])? }
+                        }
+                    },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         let fc = stack(&["fc.weight".into()])?;
         let sc = |label: &str, bytes: usize| gpu.storage(MemKind::Scratch, label, bytes as u64);
         let block = cfg.block.next_multiple_of(TILE as usize);
+        let table = |name: &str, cols| weights::q8_table(gpu, w, g, name, cols);
+        let mix = match &layers[0].mix {
+            LayerMix::Convolutions { attn, .. } => Mix::Convolutions {
+                gate: stack(&["selector_hidden.weight".into()])?,
+                pred: table("selector_predecessor.weight", 256)?,
+                succ: table("selector_successor.weight", 256)?,
+                xf: sc("draft input", block * cfg.hidden * 4),
+                dynamic: sc("conv weights", block * attn.groups as usize * 32 * 4),
+                sel_gate: sc("selector gate", block * 256 * 4),
+            },
+            LayerMix::Bridge { read, write } => {
+                let message = stack(&["bridge_message.weight".into()])?;
+                ensure!(
+                    (read.groups, message.blocks, message.groups, write.blocks) == (32, 32, 48, 16),
+                    "this DSpine drafter uses a layout KVLM does not know"
+                );
+                Mix::Bridge {
+                    message,
+                    bias: one("bridge_gate.bias".into())?,
+                    tokens: table("bridge_tokens.weight", 1024)?,
+                    words: table("bridge_words.weight", 512)?,
+                    ones: gpu.upload(w, "ones", bytemuck::cast_slice(&vec![1f32; cfg.hidden])),
+                    kept: sc("last message", block * 257 * 16),
+                }
+            }
+        };
         Ok(Self {
             fc_norm: one("enc.output_norm.weight".into())?,
             out_norm: one("output_norm.weight".into())?,
-            gate: stack(&["selector_hidden.weight".into()])?,
-            pred: weights::q8_table(gpu, w, g, "selector_predecessor.weight")?,
-            succ: weights::q8_table(gpu, w, g, "selector_successor.weight")?,
+            mix,
             feat_q: sc("features", MAX_BATCH * fc.blocks as usize * 32),
             feat_s: sc("feature scales", MAX_BATCH * fc.blocks as usize * 4),
-            xf: sc("draft input", block * cfg.hidden * 4),
-            dynamic: sc("conv weights", block * layers[0].attn_conv.groups as usize * 32 * 4),
-            sel_gate: sc("selector gate", block * 256 * 4),
             score: sc("pair scores", block * 256 * 4),
             fc,
             layers,

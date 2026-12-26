@@ -18,10 +18,11 @@ kvlm-cli models                   list the models on this computer, Ollama's inc
 kvlm-cli run [options] <message>  answer one message
 kvlm-cli bench [options] <file>   time every prompt in a file, one per line, \\n for line breaks
 kvlm-cli serve [options]          answer other programs on this computer like Ollama does
+kvlm-cli convert <folder>         shrink a published DFlash 2 or DSpine drafter for the model --model
 kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model needed
 
   --model <name or file>          a name from `models`, or a GGUF file (default: lfm3:1.7b)
-  --draft adaptive|always|off     DFlash 2 speculative decoding (default: adaptive)
+  --draft adaptive|always|off     drafting with DFlash 2 or DSpine (default: adaptive)
   --kv f16|q8|mixed|q4            conversation cache format (default: q8)
   --device <n>                    GPU number from `devices`
   --max <n>                       longest reply in tokens (run: 4096, bench: 384)
@@ -128,6 +129,17 @@ fn main() -> Result<()> {
             let port = server::listen(o.port)?;
             let engine = EngineOptions { device: o.device, kv: o.kv, prompts: saved(&o), ..Default::default() };
             server::serve(port, server::Settings { model: find(&o)?, engine, draft: o.draft, copy: o.copy })
+        }
+        "convert" if o.rest.len() == 1 => {
+            let from = std::path::Path::new(&o.rest[0]);
+            let name = from.canonicalize().ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
+            let to = kvlm_core::fetch::models_dir().join("drafters");
+            std::fs::create_dir_all(&to)?;
+            let to = to.join(format!("{}.gguf", name.context("which folder?")?));
+            let model = kvlm_core::gguf::Gguf::open(find(&o)?.path)?;
+            kvlm_core::convert::drafter(from, &to, &model)?;
+            println!("{}  {:.2} GB", to.display(), std::fs::metadata(&to)?.len() as f64 / 1e9);
+            Ok(())
         }
         "solve" if o.rest.len() == 1 => solve(&o),
         _ => {

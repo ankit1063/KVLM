@@ -25,6 +25,9 @@ pub enum Kernel {
     DynConv,
     TopK,
     Select,
+    /// What DSpine has in place of the last two.
+    Bridge,
+    Chain,
     Walk,
     Copy,
 }
@@ -68,6 +71,8 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
         Kernel::DynConv => &[QUANT, include_str!("wgsl/dynconv.wgsl")],
         Kernel::TopK => &[include_str!("wgsl/topk.wgsl")],
         Kernel::Select => &[include_str!("wgsl/select.wgsl")],
+        Kernel::Bridge => &[QUANT, include_str!("wgsl/bridge.wgsl")],
+        Kernel::Chain => &[include_str!("wgsl/chain.wgsl")],
         Kernel::Walk => &[include_str!("wgsl/walk.wgsl")],
         Kernel::Copy => &[include_str!("wgsl/copy.wgsl")],
     };

@@ -24,7 +24,7 @@ pub struct Model {
     /// How people ask for it, such as `qwen3:4b`.
     pub name: String,
     pub path: PathBuf,
-    /// A DFlash 2 drafter made for it.
+    /// A DFlash 2 or DSpine drafter made for it.
     pub draft: Option<PathBuf>,
     pub bytes: u64,
     pub modified: SystemTime,
@@ -113,16 +113,68 @@ pub fn default_model() -> Option<Model> {
     Some(m)
 }
 
+/// What tells whether a drafter was made for a model.
+struct Shape {
+    drafts: bool,
+    /// Of a drafter: those of its model, where the file says so. [`crate::convert`] adds them.
+    arch: Option<String>,
+    layers: Option<usize>,
+    hidden: usize,
+}
+
+impl Shape {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = Gguf::peek(path).ok()?;
+        let text = |k: &str| meta.get(k).and_then(Meta::as_str).map(str::to_owned);
+        let number = |k: &str| meta.get(k).and_then(Meta::as_usize);
+        let own = text("general.architecture")?;
+        let hidden = number(&format!("{own}.embedding_length"))?;
+        let drafts = matches!(own.as_str(), "dflash" | "dspine");
+        let (arch, layers) = if drafts {
+            (text("kvlm.target.architecture"), number("kvlm.target.block_count"))
+        } else {
+            (Some(own.clone()), number(&format!("{own}.block_count")))
+        };
+        Some(Self { drafts, arch, layers, hidden })
+    }
+
+    /// Without a word about its model, a drafter belongs to the models in its own folder.
+    fn fits(&self, model: &Shape, together: bool) -> bool {
+        let named = self.arch.is_some() && self.arch == model.arch && self.layers == model.layers;
+        self.hidden == model.hidden && (named || self.arch.is_none() && together)
+    }
+}
+
 /// Every model file found, LFM3 first. Not all of them have to work with KVLM.
 pub fn list() -> Vec<Model> {
     let mut all: Vec<Model> = default_model().into_iter().collect();
-    let files = fs::read_dir(fetch::models_dir()).into_iter().flatten().flatten().map(|e| e.path());
+    let inside = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()
+    };
+    // The folder and those in it.
+    let files = inside(&fetch::models_dir()).into_iter().flat_map(|p| if p.is_dir() { inside(&p) } else { vec![p] });
     let mut own: Vec<Model> = files
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
         .filter(|p| p.file_name().is_none_or(|n| n != fetch::TARGET.name && n != fetch::DRAFT.name))
         .filter_map(|p| Model::from_file(p.file_stem()?.to_string_lossy().into_owned(), p))
         .collect();
+    let mut drafters: Vec<(Shape, PathBuf)> = vec![];
+    own.retain(|m| match Shape::of(&m.path) {
+        Some(s) if s.drafts => {
+            drafters.push((s, m.path.clone()));
+            false
+        }
+        _ => true,
+    });
+    drafters.sort_by(|a, b| a.1.cmp(&b.1));
     own.extend(ollama_dir().into_iter().flat_map(|d| ollama(&d)));
+    if !drafters.is_empty() {
+        for m in &mut own {
+            let Some(shape) = Shape::of(&m.path) else { continue };
+            let fitting = drafters.iter().find(|(d, path)| d.fits(&shape, path.parent() == m.path.parent()));
+            m.draft = fitting.map(|(_, path)| path.clone());
+        }
+    }
     own.sort_by(|a, b| a.name.cmp(&b.name));
     all.extend(own);
     all
@@ -207,6 +259,17 @@ mod tests {
         assert!(["lfm3", "lfm3:latest", "lfm3:1.7b", "LFM3-1.7B", "lfm3-1.7b:latest"].iter().all(|n| m.is(n)));
         assert!(["", "lfm3:8b", "llama3.2", "latest"].iter().all(|n| !m.is(n)));
         assert!(model("mistral:latest").is("mistral") && !model("mistral:7b").is("mistral"));
+    }
+
+    #[test]
+    fn drafters() {
+        let shape = |drafts, arch: Option<&str>, layers, hidden| Shape { drafts, arch: arch.map(Into::into), layers, hidden };
+        let model = shape(false, Some("qwen3"), Some(36), 2560);
+        assert!(shape(true, Some("qwen3"), Some(36), 2560).fits(&model, false));
+        assert!(!shape(true, Some("gemma3"), Some(36), 2560).fits(&model, true));
+        assert!(!shape(true, Some("qwen3"), Some(28), 2560).fits(&model, true));
+        assert!(shape(true, None, None, 2560).fits(&model, true) && !shape(true, None, None, 2560).fits(&model, false));
+        assert!(!shape(true, None, None, 4096).fits(&model, true));
     }
 
     #[test]

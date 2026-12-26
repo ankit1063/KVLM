@@ -47,6 +47,24 @@ fn main() -> anyhow::Result<()> {
         m.write_state(StateHead { past: ids.len() as u32, n: 1, penalty: 1.0, ..Default::default() }, &[first]);
         step(&m, Pass::Draft);
         let raw = m.read_candidates(dc.block.div_ceil(4))?.concat();
+        // Pairs that both have, by their difference from the best one of the place.
+        let scores = m.read_pair_scores()?;
+        let (mut worst, mut sum, mut pairs, mut spread) = (0f32, 0f32, 0, 0f32);
+        for t in 2..dc.block {
+            let find = |t: usize, id: u32| l.candidates[t - 1].iter().position(|&c| c == id);
+            for (i, a) in raw[(t - 1) * 16..][..16].iter().enumerate() {
+                for (j, b) in raw[t * 16..][..16].iter().enumerate() {
+                    if let (Some(x), Some(y)) = (find(t - 1, a.0), find(t, b.0)) {
+                        let (gpu, cpu) = (scores[t * 256 + i * 16 + j], l.scores[t - 1][x * 16 + y]);
+                        worst = worst.max((gpu - cpu).abs());
+                        sum += (gpu - cpu).abs();
+                        spread += (cpu - l.scores[t - 1][y]).abs();
+                        pairs += 1;
+                    }
+                }
+            }
+        }
+        println!("  {pairs} pair scores: differ by {:.4} on average, {worst:.4} at most; the token before moves them by {:.4}", sum / pairs as f32, spread / pairs as f32);
         for t in 1..dc.block {
             let g: Vec<_> = raw[t * 16..][..16].iter().collect();
             let same = g.iter().filter(|c| l.candidates[t - 1].contains(&c.0)).count();
