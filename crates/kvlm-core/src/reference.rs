@@ -382,8 +382,7 @@ pub fn draft(target: &Gguf, t: &ModelConfig, g: &Gguf, c: &DraftConfig, layer_in
     let size = |t: usize| 1.0 / (dot(h.row(t), h.row(t)) / c.hidden as f32 + c.norm_eps).sqrt();
     let sizes: Vec<f32> = (0..c.block).map(size).collect();
     let h = normed(g, "output_norm.weight", &h, c.norm_eps)?;
-    let mut logits = matmul(target, t.head, &h)?;
-    logits.d.iter_mut().for_each(|v| *v = shape_logit(t, *v));
+    let logits = matmul(target, t.head, &h)?;
     let gate = if last.is_none() { Some(matmul(g, "selector_hidden.weight", &h)?) } else { None };
 
     // Score every (previous candidate, candidate) pair.

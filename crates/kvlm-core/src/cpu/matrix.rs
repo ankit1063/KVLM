@@ -103,21 +103,23 @@ impl<T> Shared<T> {
 }
 
 impl Matrix {
-    pub fn load(g: &Gguf, name: &str) -> Result<Self> {
+    /// Row `r` is taken from row `order(r)` of the file.
+    pub fn load(g: &Gguf, name: &str, order: impl Fn(usize) -> usize + Sync) -> Result<Self> {
         let (t, src) = g.tensor(name)?;
         ensure!(
             t.dtype == DType::Q4K && t.rows % LANES == 0,
             "{name}: only Q4_K layers can run on the processor so far"
         );
-        Ok(Self::pack(src, t.rows, t.cols))
+        Ok(Self::pack(src, t.rows, t.cols, order))
     }
 
-    pub fn pack(src: &[u8], rows: usize, cols: usize) -> Self {
+    pub fn pack(src: &[u8], rows: usize, cols: usize, order: impl Fn(usize) -> usize + Sync) -> Self {
         let stride = DType::Q4K.row_bytes(cols);
         let runs = cols / WIDE;
         let mut data = vec![0u8; rows / LANES * runs * RUN];
-        data.par_chunks_exact_mut(runs * RUN).zip(src.par_chunks_exact(stride * LANES)).for_each(|(dst, src)| {
-            for (r, row) in src.chunks_exact(stride).enumerate() {
+        data.par_chunks_exact_mut(runs * RUN).enumerate().for_each(|(group, dst)| {
+            for r in 0..LANES {
+                let row = &src[order(group * LANES + r) * stride..][..stride];
                 for (dst, s) in dst.chunks_exact_mut(RUN).zip(row.chunks_exact(144)) {
                     dst[r * 2..][..2].copy_from_slice(&s[..2]);
                     dst[16 + r * 2..][..2].copy_from_slice(&s[2..4]);
@@ -349,7 +351,7 @@ mod tests {
             b[..2].copy_from_slice(&half::f16::from_f32(0.001 + (next() % 100) as f32 * 1e-5).to_le_bytes());
             b[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
         }
-        let m = Matrix::pack(&src, rows, cols);
+        let m = Matrix::pack(&src, rows, cols, |r| r);
         let x: Vec<f32> = (0..tokens * cols).map(|_| next() as f32 / 32768.0 - 1.0).collect();
         let mut input = Input::default();
         let pool = Pool::new(3);

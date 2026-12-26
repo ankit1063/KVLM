@@ -483,10 +483,19 @@ impl GpuModel {
         g: &Gguf,
         draft: Option<&Gguf>,
         kv: KvPrecision,
-        progress: impl FnMut(f32),
+        mut progress: impl FnMut(f32),
     ) -> Result<Self> {
         let first = Self::split(&gpu, g, draft)?;
-        gpu.clone().fitting(|| Self::load_unchecked(gpu, g, draft, kv, first, progress))?
+        // The split is an estimate, and other programs use the card too. So be ready to take less.
+        let mut more = 0;
+        loop {
+            let made = gpu.fitting(|| Self::load_unchecked(gpu.clone(), g, draft, kv, first + more, &mut progress));
+            match made.and_then(|m| m) {
+                Err(_) if first > 0 && more < 4 => more += 2,
+                made => return made,
+            }
+            gpu.wait()?;
+        }
     }
 
     /// How many of the first layers have to run on the processor, because not all fit on the card.
@@ -514,9 +523,12 @@ impl GpuModel {
         let scratch = b * (h * 8 + y * 4 + cfg.ffn as u64 * 3 + h * 5 * 2 + 20_000) + cfg.vocab as u64 * 16 * 5;
         let long = VISIT_TOKENS as u64 * h * 4;
         let fixed = size(g, cfg.head) + drafter + scratch + long + SPARE + (192 << 20);
-        let layer = size(g, "blk.0.").max(1);
+        // On the card a layer takes a little more than in the file.
+        let layer = (size(g, "blk.0.") * 105 / 100).max(1);
+        // Vulkan also keeps the two buffers for visiting layers there.
+        let visitors = if gpu.lanes { 2 * layer } else { 0 };
         let free = gpu.free_memory()?;
-        let fit = (free.saturating_sub(fixed) / layer) as usize;
+        let fit = (free.saturating_sub(fixed + visitors) / layer) as usize;
         ensure!(fit > 0, "this model leaves no room for a single layer on the {}", gpu.info.name);
         Ok(n - fit.min(n))
     }
@@ -544,13 +556,8 @@ impl GpuModel {
             "token_embd.weight" if embed.is_some() => embed.clone().unwrap(),
             own => table(own)?,
         };
-        // Row `r` of a head's queries or keys, counted so that values `i` and `i + d / 2` belong
-        // together in the rotary embedding.
         let d = cfg.attn.head_dim;
-        let paired = |tensor: usize, r: usize| match (tensor, cfg.rope_neighbours) {
-            (0 | 1, true) => r - r % d + if r % d < d / 2 { r % d * 2 } else { (r % d - d / 2) * 2 + 1 },
-            _ => r,
-        };
+        let paired = |tensor: usize, r: usize| if tensor < 2 { cfg.paired_row(r) } else { r };
         progress(1.0 / total);
         let mut layers = Vec::new();
         for (il, &kind) in cfg.layers.iter().enumerate().skip(first) {
@@ -730,7 +737,10 @@ impl GpuModel {
             self.capacity = cap;
             self.reach = tokens;
         }
-        self.build();
+        // Without a first cache there is nothing to go back to.
+        if self.capacity > 0 {
+            self.build();
+        }
         grown
     }
 
@@ -908,8 +918,9 @@ impl GpuModel {
         let layout = m.layout.defs();
         let weights = m.buffers();
         let mut bufs = [&weights[..], &[(3, x.0), (4, x.1), (5, y)]].concat();
-        // The very end of the model may shape the output.
-        let shaped = head.is_some() && (self.cfg.logit_scale != 1.0 || self.cfg.logit_cap > 0.0);
+        // The very end of the model may shape the output. The scores for pairs of tokens in a
+        // drafter are made for its bare output.
+        let shaped = label == "head" && (self.cfg.logit_scale != 1.0 || self.cfg.logit_cap > 0.0);
         let cap = if self.cfg.logit_cap > 0.0 { self.cfg.logit_cap } else { 1e6 };
         let shaping = [("SHAPED", shaped as u32), ("LOGIT_SCALE_F", self.cfg.logit_scale.to_bits()), ("LOGIT_CAP_F", cap.to_bits())];
         let layout: Vec<_> = layout.into_iter().chain(shaping.into_iter().filter(|_| shaped)).collect();
@@ -1319,7 +1330,7 @@ impl GpuModel {
                 .concat(),
             )),
         };
-        let head = |seen| self.matmul("head", &self.head, all(&self.head), x, hb, &s.logits, Some(seen));
+        let head = |label, seen| self.matmul(label, &self.head, all(&self.head), x, hb, &s.logits, Some(seen));
         let accept = |rows: u32| Op {
             label: "accept",
             dims: Dims::Fixed(1),
@@ -1343,15 +1354,15 @@ impl GpuModel {
                 &[(1, &s.logits), (2, &s.best), (3, &s.cand)],
             )),
         };
-        g.head_one = vec![final_norm(1), head(&s.seen)];
+        g.head_one = vec![final_norm(1), head("head", &s.seen)];
         g.accept_one = vec![accept(1)];
         g.sample_topk = vec![topk(TOP_K as u32)];
 
         // --- drafted blocks -----------------------------------------------------------
         let block = self.block() as u32;
-        g.head_block = vec![final_norm(block), head(&s.seen)];
+        g.head_block = vec![final_norm(block), head("head", &s.seen)];
         g.accept_block = vec![accept(block)];
-        g.head_all = vec![final_norm(0), head(&s.seen)];
+        g.head_all = vec![final_norm(0), head("head", &s.seen)];
         let alone = self.draft.is_none();
         let shortest = if alone { SHORTEST_COPY_ALONE } else { SHORTEST_COPY };
         let copy = |search: u32, bufs: &[(u32, &Buf)]| {
@@ -1395,7 +1406,8 @@ impl GpuModel {
                 // With the block's size, all of it sees all of it.
                 let seen = if d.cfg.mixing == Mixing::Bridge { 0 } else { block };
                 g.draft.push(self.attention(cache, h, kvh, window, None, seen, 0));
-                g.draft.push(self.matmul("draft out", &l.output, all(&l.output), x, hb, &s.y, None));
+                // As attention leaves it: the width of all heads, which can differ from that of the layer.
+                g.draft.push(self.matmul("draft out", &l.output, all(&l.output), x, h * 128 / 32, &s.y, None));
                 g.draft.extend(after_attn);
                 g.draft.extend(before_ffn);
                 g.draft.push(self.matmul("draft up", &l.gate_up, all(&l.gate_up), x, hb, &s.y, None));
@@ -1403,7 +1415,7 @@ impl GpuModel {
                 g.draft.push(self.matmul("draft down", &l.down, all(&l.down), x, ffn_blocks(d.cfg.ffn), &s.y, None));
                 g.draft.extend(after_ffn);
             }
-            g.draft.push(head(&s.no_seen));
+            g.draft.push(head("draft head", &s.no_seen));
             let pairs = |kernel, groups, bufs: &[(u32, &Buf)]| Op {
                 label: "select",
                 dims: Dims::Fixed(groups),

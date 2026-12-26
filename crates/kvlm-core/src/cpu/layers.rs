@@ -61,7 +61,7 @@ struct Scratch {
 
 /// Whether the layers of a file can run here.
 pub fn supported(g: &Gguf, c: &ModelConfig) -> bool {
-    let plain = c.layers.iter().all(|&k| k != LayerKind::Conv) && c.activation == Activation::Silu && !c.rope_neighbours;
+    let plain = c.layers.iter().all(|&k| k != LayerKind::Conv) && c.activation == Activation::Silu;
     plain
         && c.gate != Gate::Head
         && g.tensors.iter().filter(|(n, t)| n.starts_with("blk.") && t.rows > 1).all(|(_, t)| t.dtype == DType::Q4K && t.rows % 32 == 0)
@@ -69,12 +69,13 @@ pub fn supported(g: &Gguf, c: &ModelConfig) -> bool {
 
 impl Layer {
     fn load(g: &Gguf, c: &ModelConfig, il: usize) -> Result<Self> {
-        let m = |n: &str| Matrix::load(g, &format!("blk.{il}.{n}.weight"));
+        let m = |n: &str| Matrix::load(g, &format!("blk.{il}.{n}.weight"), |r| r);
+        let paired = |n: &str| Matrix::load(g, &format!("blk.{il}.{n}.weight"), |r| c.paired_row(r));
         let f = |n: &str| g.tensor_f32(&format!("blk.{il}.{n}.weight"));
         Ok(Self {
             kind: c.layers[il],
-            q: m("attn_q")?,
-            k: m("attn_k")?,
+            q: paired("attn_q")?,
+            k: paired("attn_k")?,
             v: m("attn_v")?,
             attn_gate: (c.gate == Gate::Value).then(|| m("attn_gate")).transpose()?,
             output: m("attn_output")?,

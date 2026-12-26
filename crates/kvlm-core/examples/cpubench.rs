@@ -8,7 +8,7 @@ fn main() {
     let (rows, cols) = (19968, 6656);
     let src: Vec<u8> = (0..rows * cols / 256 * 144).map(|i| (i * 7 >> 3) as u8 & 0x3f).collect();
     let n = (gb * 1e9 / src.len() as f64).ceil() as usize;
-    let all: Vec<Matrix> = (0..n).map(|_| Matrix::pack(&src, rows, cols)).collect();
+    let all: Vec<Matrix> = (0..n).map(|_| Matrix::pack(&src, rows, cols, |r| r)).collect();
     let bytes: usize = all.iter().map(Matrix::bytes).sum();
     for threads in [20, 16, 14, 12, 10, 8, 6] {
         let pool = Pool::new(threads);

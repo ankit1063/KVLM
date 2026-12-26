@@ -180,7 +180,7 @@ impl ModelConfig {
             qk_norm: has_any(g, "attn_q_norm.weight"),
             gate,
             post_norm: has("blk.0.post_ffw_norm.weight"),
-            rope_neighbours: matches!(arch.as_str(), "llama" | "mistral3"),
+            rope_neighbours: matches!(arch.as_str(), "llama" | "mistral3" | "muse-glimmer"),
             head: if has("output.weight") { "output.weight" } else { "token_embd.weight" },
             layers,
             arch,
@@ -188,6 +188,18 @@ impl ModelConfig {
         ensure!(cfg.hidden % 32 == 0 && cfg.ffn % 32 == 0, "layer widths must be multiples of 32");
         cfg.check_tensors(g)?;
         Ok(cfg)
+    }
+
+    /// The row in the file that becomes row `r` of the queries or keys. The kernels turn values `i`
+    /// and `i + d / 2` of a head together. Where a model pairs neighbours instead, its rows are put
+    /// in that order. A norm for queries or keys has the same factor for all of a pair's values.
+    pub fn paired_row(&self, r: usize) -> usize {
+        let d = self.attn.head_dim;
+        match (self.rope_neighbours, r % d) {
+            (false, _) => r,
+            (true, i) if i < d / 2 => r - i + i * 2,
+            (true, i) => r - i + (i - d / 2) * 2 + 1,
+        }
     }
 
     /// The matrices and vectors a layer consists of.
