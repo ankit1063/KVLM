@@ -12,8 +12,9 @@ use crate::EngineOptions;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -98,14 +99,11 @@ impl Store {
         let path = self.entries[found.index].path.clone();
         let mut read = || -> Result<Vec<u32>> {
             let (e, mut file, total) = header(&path)?;
+            let start = file.stream_position()?;
+            drop(file);
             let sizes = sizes(e.tokens.len());
             ensure!(sizes.iter().sum::<u64>() <= total, "the file does not fit the model");
-            let mut buffer = vec![];
-            for (i, size) in sizes.iter().enumerate() {
-                buffer.resize(*size as usize, 0);
-                file.read_exact(&mut buffer)?;
-                part(i, &buffer)?;
-            }
+            read_ahead(&path, start, &sizes, &mut part)?;
             // The time of last use decides which files go first.
             let _ = File::options().append(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
             Ok(e.tokens)
@@ -169,6 +167,47 @@ fn write(path: &Path, tokens: &[u32], early: usize, parts: &[Vec<u8>]) -> Result
     Ok(())
 }
 
+/// Hand over the parts of a file in order, while other threads read the next ones. An SSD is much
+/// faster with several reads at once, and it goes on while the GPU takes a part. The idea of
+/// issuing reads long before their use is from MFlashKV.
+fn read_ahead(path: &Path, start: u64, sizes: &[u64], part: &mut impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
+    const READERS: usize = 4;
+    let places: Vec<u64> = sizes.iter().scan(start, |at, size| Some(std::mem::replace(at, *at + size))).collect();
+    std::thread::scope(|s| {
+        let readers: Vec<_> = (0..READERS)
+            .map(|r| {
+                // One part waits while the next is read. Used buffers come back.
+                let (full, ready) = sync_channel::<std::io::Result<Vec<u8>>>(1);
+                let (used, empty) = channel::<Vec<u8>>();
+                let places = &places;
+                s.spawn(move || {
+                    let mut file = File::open(path);
+                    for i in (r..sizes.len()).step_by(READERS) {
+                        let mut buffer = empty.try_recv().unwrap_or_default();
+                        buffer.resize(sizes[i] as usize, 0);
+                        let read = match &mut file {
+                            Ok(f) => f.seek(SeekFrom::Start(places[i])).and_then(|_| f.read_exact(&mut buffer)),
+                            Err(e) => Err(std::io::Error::from(e.kind())),
+                        };
+                        // Nobody listens any more after an error.
+                        if full.send(read.map(|_| buffer)).is_err() {
+                            return;
+                        }
+                    }
+                });
+                (ready, used)
+            })
+            .collect();
+        for i in 0..sizes.len() {
+            let (ready, used) = &readers[i % READERS];
+            let buffer = ready.recv().context("a reader stopped")??;
+            part(i, &buffer)?;
+            let _ = used.send(buffer);
+        }
+        Ok(())
+    })
+}
+
 /// The start of a file, the file from there on, and how many bytes should follow.
 fn header(path: &Path) -> Result<(Entry, BufReader<File>, u64)> {
     let mut f = BufReader::new(File::open(path)?);
@@ -210,6 +249,31 @@ fn trim(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `KVLM_FILE=big.bin cargo test --release -p kvlm-core --lib reads_ahead -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures the SSD"]
+    #[cfg(windows)]
+    fn reads_ahead() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = PathBuf::from(std::env::var("KVLM_FILE").unwrap());
+        let sizes = [30u64 << 20; 70];
+        for together in [false, true, false, true] {
+            // Opening a file without buffering makes Windows drop what it holds of it.
+            drop(File::options().read(true).custom_flags(0x2000_0000).open(&path).unwrap());
+            let start = std::time::Instant::now();
+            let mut sum = 0u64;
+            if together {
+                read_ahead(&path, 4096, &sizes, &mut |_, b| Ok(sum += b[b.len() / 2] as u64)).unwrap();
+            } else {
+                let (mut f, mut b) = (File::open(&path).unwrap(), vec![0; sizes[0] as usize]);
+                f.seek(SeekFrom::Start(4096)).unwrap();
+                sizes.iter().for_each(|_| (f.read_exact(&mut b).unwrap(), sum += b[b.len() / 2] as u64).1);
+            }
+            let gb = sizes.iter().sum::<u64>() as f64 / 1e9;
+            println!("together {together}: {:.2} GB/s (check {sum})", gb / start.elapsed().as_secs_f64());
+        }
+    }
 
     #[test]
     fn finds_loads_and_rejects() {
