@@ -56,7 +56,7 @@ pub struct Store {
 impl Store {
     pub fn open(root: &Path, opt: &EngineOptions) -> Result<Self> {
         let mut id = Sha256::new();
-        id.update(format!("{} {}", env!("CARGO_PKG_VERSION"), opt.kv.bits()));
+        id.update(format!("{} {:?}", env!("CARGO_PKG_VERSION"), opt.kv.bits()));
         for file in std::iter::once(&opt.model).chain(&opt.draft) {
             let m = fs::metadata(file)?;
             let changed = m.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -92,7 +92,7 @@ impl Store {
         &mut self,
         found: &Found,
         sizes: impl Fn(usize) -> Vec<u64>,
-        mut part: impl FnMut(usize, &[u8]),
+        mut part: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<Vec<u32>> {
         self.finish();
         let path = self.entries[found.index].path.clone();
@@ -104,7 +104,7 @@ impl Store {
             for (i, size) in sizes.iter().enumerate() {
                 buffer.resize(*size as usize, 0);
                 file.read_exact(&mut buffer)?;
-                part(i, &buffer);
+                part(i, &buffer)?;
             }
             // The time of last use decides which files go first.
             let _ = File::options().append(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!((f.at, f.early), (600, true));
         assert_eq!(s.find(&tokens, true, 240).unwrap().at, 999);
         let mut sum = 0;
-        let got = s.load(&f, |_| vec![10, 20], |_, b| sum += b.iter().map(|&b| b as usize).sum::<usize>()).unwrap();
+        let got = s.load(&f, |_| vec![10, 20], |_, b| { sum += b.iter().map(|&b| b as usize).sum::<usize>(); Ok(()) }).unwrap();
         assert_eq!((got, sum), (tokens, 50));
 
         // A damaged file is ignored.

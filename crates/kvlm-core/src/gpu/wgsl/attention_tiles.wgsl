@@ -47,13 +47,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (pos >= st.past + st.n || li >= PER_GROUP * QUADS) { return; }
     let kv = wg.y;
     let quad = li % QUADS;
-    let entry = ((pos % p.slots) * p.kv_heads + kv) * KV_WORDS;
+    let at = (pos % p.slots) * p.kv_heads + kv;
+    let key = at * K_WORDS;
 //#if PLAIN
     let to = (rel * p.kv_heads + kv) * QUADS + quad;
 //#else
     let to = (((rel >> 4u) * p.kv_heads + kv) * PIECES + (quad >> 2u)) * 64u + (rel & 15u) * 4u + (quad & 3u);
 //#endif
-    kt[to] = vec4<f16>(key4(entry, quad) * key_scale(entry, quad >> 3u));
-    vt[to] = vec4<f16>(value4(entry, quad));
+    kt[to] = vec4<f16>(key4(key, quad) * key_scale(key, quad >> 3u));
+    vt[to] = vec4<f16>(value4(at * V_WORDS, quad));
 }
 //#endif

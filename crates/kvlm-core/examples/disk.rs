@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
     let kv = match a.get(3).map(String::as_str) {
         Some("f16") => KvPrecision::F16,
         Some("q4") => KvPrecision::Q4,
+        Some("mixed") => KvPrecision::Mixed,
         _ => KvPrecision::Q8,
     };
     let open = |prompts| {

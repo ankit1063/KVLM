@@ -129,6 +129,7 @@ pub struct Engine {
     /// Tokens at the end of `cached` that were read ahead of a question.
     ahead: usize,
     saved: Option<Store>,
+    options: EngineOptions,
     readbacks: Vec<wgpu::Buffer>,
     /// Observed seconds per plain step and per speculative round.
     cost_plain: f64,
@@ -153,6 +154,7 @@ impl Engine {
             ahead: 0,
             // Without a usable folder the engine works as before.
             saved: opt.prompts.as_ref().and_then(|dir| Store::open(dir, opt).ok()),
+            options: opt.clone(),
             readbacks: vec![],
             cost_plain: 0.0,
             cost_round: 0.0,
@@ -189,6 +191,22 @@ impl Engine {
         self.checkpoint = 0;
         self.early = 0;
         self.ahead = 0;
+    }
+
+    /// Make room for a text. If it does not fit in the GPU's memory with the default cache format,
+    /// go on with a smaller one, which costs a little quality.
+    fn make_room(&mut self, tokens: usize) -> Result<()> {
+        let tokens = tokens + self.model.block();
+        let full = self.model.reserve(tokens);
+        if full.is_ok() || tokens > self.context_limit() || self.kv_precision() != KvPrecision::Q8 {
+            return full;
+        }
+        self.reset();
+        self.options.kv = KvPrecision::Mixed;
+        self.model.set_kv_precision(self.options.kv)?;
+        // Caches on disk have the other format.
+        self.saved = self.options.prompts.as_ref().and_then(|dir| Store::open(dir, &self.options).ok());
+        self.model.reserve(tokens)
     }
 
     fn submit(&self, pass: Pass) {
@@ -257,7 +275,7 @@ impl Engine {
         if text.len() < common + LEAST_AHEAD {
             return Ok(0);
         }
-        self.model.reserve(text.len() + self.model.block())?;
+        self.make_room(text.len())?;
         let start = self.resume(text);
         for batch in text[start..].chunks(MAX_BATCH) {
             if !go_on() {
@@ -294,7 +312,7 @@ impl Engine {
         let start = Instant::now();
         self.model.copying = params.copy_drafts;
         let mut stats = GenStats { prompt_tokens: prompt.len(), ..Default::default() };
-        self.model.reserve(prompt.len() + self.model.block())?;
+        self.make_room(prompt.len())?;
 
         let mut seen = vec![0u32; self.model.cfg.vocab.div_ceil(32)];
         let penalty = params.sampling.repeat_penalty;

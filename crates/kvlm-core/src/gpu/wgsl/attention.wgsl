@@ -90,7 +90,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         acc = fma(vec4<f32>(e), sum, acc);
     }
     acc *= 1.0 / total;
-//#if KV_BITS == 4
+//#if V_BITS == 4
     if (li < QUADS) {
         for (var i = 0u; i < 4u; i++) { tmp[li * 4u + i] = acc[i]; }
     }
@@ -144,7 +144,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         let pos = base + li;
         var s: array<f32, TOKENS>;
         if (pos < stop) {
-            let entry = ((pos % p.slots) * p.kv_heads + kv) * KV_WORDS;
+            let entry = ((pos % p.slots) * p.kv_heads + kv) * K_WORDS;
             for (var b = 0u; b < BLOCKS32; b++) {
                 var part: array<f32, TOKENS>;
                 for (var i = b * 8u; i < b * 8u + 8u; i++) {
@@ -189,7 +189,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         workgroupBarrier();
 
         for (var i = mine; i < min(mine + 64u / COPIES, max(stop - base, mine)); i++) {
-            let v = value4((((base + i) % p.slots) * p.kv_heads + kv) * KV_WORDS, quad);
+            let v = value4((((base + i) % p.slots) * p.kv_heads + kv) * V_WORDS, quad);
             for (var t = 0u; t < TOKENS; t++) {
                 let e = score[t * 64u + i];
                 total[t] += e;

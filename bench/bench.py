@@ -23,7 +23,7 @@ times and the run with the median time counts, so use an odd number. Speeds are 
 over total seconds of a set, as each engine reports them. "memory" is what nvidia-smi shows at most.
 """
 
-import argparse, json, os, subprocess, threading, time, urllib.request
+import argparse, contextlib, json, os, subprocess, threading, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -70,8 +70,9 @@ def ollama(model, plain, file, runs, most):
     return rows
 
 
-def llama(model, plain, file, runs, most):
-    """llama-server on the model file that Ollama uses."""
+@contextlib.contextmanager
+def llama_server(model, plain):
+    """llama-server on the model file that Ollama uses. Gives the address to ask."""
     def path(name, key="FROM"):
         lines = post("show", dict(model=name))["modelfile"].splitlines()
         return next(line.split(" ", 1)[1].strip().strip('"') for line in lines if line.startswith(key + " "))
@@ -89,14 +90,6 @@ def llama(model, plain, file, runs, most):
     if cuda.exists():
         env |= dict(PATH=f"{cuda};{server.parent};{env['PATH']}", GGML_BACKEND_PATH=str(cuda / "ggml-cuda.dll"))
     process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    def ask(text, most=most):
-        body = dict(messages=[dict(role="user", content=text)], temperature=0, max_tokens=most, cache_prompt=False,
-                    chat_template_kwargs=dict(enable_thinking=ours))
-        request = urllib.request.Request("http://127.0.0.1:11600/v1/chat/completions", json.dumps(body).encode(),
-                                         {"Content-Type": "application/json"})
-        return json.load(urllib.request.urlopen(request, timeout=300))["timings"]
-
     try:
         for _ in range(240):
             try:
@@ -106,6 +99,21 @@ def llama(model, plain, file, runs, most):
                 if process.poll() is not None:
                     raise RuntimeError(f"{server.name} did not start")
                 time.sleep(0.25)
+        yield "http://127.0.0.1:11600"
+    finally:
+        process.terminate()
+        process.wait()
+
+
+def llama(model, plain, file, runs, most):
+    with llama_server(model, plain) as url:
+        def ask(text, most=most):
+            body = dict(messages=[dict(role="user", content=text)], temperature=0, max_tokens=most, cache_prompt=False,
+                        chat_template_kwargs=dict(enable_thinking=model == LFM))
+            request = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
+                                             {"Content-Type": "application/json"})
+            return json.load(urllib.request.urlopen(request, timeout=300))["timings"]
+
         ask("Count from one to fifty.")
         rows = []
         for i, prompt in enumerate(p for p in file.read_text(encoding="utf8").splitlines() if p.strip()):
@@ -113,9 +121,6 @@ def llama(model, plain, file, runs, most):
                 t = ask(prompt.replace("\\n", "\n"))
                 rows.append((i, t["prompt_n"], t["prompt_ms"] / 1e3, t["predicted_n"], t["predicted_ms"] / 1e3))
         return rows
-    finally:
-        process.terminate()
-        process.wait()
 
 
 def median(rows, seconds):

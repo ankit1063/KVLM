@@ -27,9 +27,15 @@ const CONV_SLOTS: usize = MAX_BATCH + 32;
 pub(crate) const CONTEXT_LIMIT: usize = 1280 * 256 - 256 * 256;
 /// Room for the sizes of all dispatches of the drafter.
 const MAX_DRAFT_STEPS: usize = 128;
-/// The longest context whose decoded keys and values are kept as tiles while a prompt is read
-/// on the matrix units. Longer ones are read by attention.wgsl.
+/// The longest context that attention_units.wgsl reads, because of its attention weights. Longer
+/// ones are read by attention_wide.wgsl, which stores none, or else by attention.wgsl.
 const TILED_CONTEXT: usize = 32768;
+/// Long caches grow by this many positions at a time, short ones by doubling.
+const GROWTH: usize = 4096;
+/// Bytes sent to the GPU at a time while caches are loaded from disk.
+const UPLOAD: usize = 32 << 20;
+/// Memory that has to stay free next to the caches, for data on its way to and from the GPU.
+const SPARE: u64 = 160 << 20;
 /// attention_units.wgsl handles as many heads at a time as have weights of this many bytes in
 /// all, so that they stay in the GPU's cache between its passes, but at least
 /// `LEAST_HEADS`, or most of the GPU would be idle.
@@ -56,26 +62,26 @@ pub enum KvPrecision {
     /// 8-bit, one scale per 32 values. 1.9x smaller.
     #[default]
     Q8,
+    /// Keys as in `Q8`, values as in `Q4`. 2.5x smaller, and much closer to `Q8` than to `Q4`.
+    Mixed,
     /// 4-bit, one scale per 32 values. 3.6x smaller.
     Q4,
 }
 
 impl KvPrecision {
-    pub fn bits(self) -> u32 {
+    /// Bits per element of keys and of values.
+    pub fn bits(self) -> [u32; 2] {
         match self {
-            Self::F16 => 16,
-            Self::Q8 => 8,
-            Self::Q4 => 4,
+            Self::F16 => [16, 16],
+            Self::Q8 => [8, 8],
+            Self::Mixed => [8, 4],
+            Self::Q4 => [4, 4],
         }
     }
-    /// The largest code.
-    fn levels(self) -> f32 {
-        if self == Self::Q4 { 7.0 } else { 127.0 }
-    }
-    /// 32-bit words per head and position, for keys or values. See kv.wgsl.
-    fn words(self, head_dim: usize) -> usize {
+    /// 32-bit words per head and position, for keys and for values. See kv.wgsl.
+    fn words(self, head_dim: usize) -> [usize; 2] {
         let scales = if self == Self::F16 { 0 } else { head_dim.div_ceil(64) };
-        head_dim * self.bits() as usize / 32 + scales
+        self.bits().map(|bits| head_dim * bits as usize / 32 + scales)
     }
 }
 
@@ -184,7 +190,7 @@ impl Scan {
     fn steps(&self, t: u32, reach: u32, mut run: impl FnMut(&Stage, [u32; 3])) {
         if let Some(u) = &self.units
             && t > TILE
-            && reach <= TILED_CONTEXT as u32
+            && (u.wide.is_some() || reach <= TILED_CONTEXT as u32)
         {
             let seen = reach.min(self.window.saturating_add(MAX_BATCH as u32 + 16));
             run(&u.cache, [seen.div_ceil(self.per_group), self.kv_heads, 1]);
@@ -433,6 +439,16 @@ impl GpuModel {
         g: &Gguf,
         draft: Option<&Gguf>,
         kv: KvPrecision,
+        progress: impl FnMut(f32),
+    ) -> Result<Self> {
+        gpu.clone().fitting(|| Self::load_unchecked(gpu, g, draft, kv, progress))?
+    }
+
+    fn load_unchecked(
+        gpu: Arc<Gpu>,
+        g: &Gguf,
+        draft: Option<&Gguf>,
+        kv: KvPrecision,
         mut progress: impl FnMut(f32),
     ) -> Result<Self> {
         let cfg = ModelConfig::from_gguf(g)?;
@@ -588,76 +604,124 @@ impl GpuModel {
         self.cfg.max_context.min(CONTEXT_LIMIT)
     }
 
-    /// Make room for `tokens` positions. Grows by doubling and keeps the cached content.
+    /// Use another cache format from now on. Forgets everything cached.
+    pub fn set_kv_precision(&mut self, kv: KvPrecision) -> Result<()> {
+        self.graph = Graph::default();
+        self.caches.clear();
+        self.draft_caches.clear();
+        self.checkpoint.clear();
+        self.early.clear();
+        self.capacity = 0;
+        self.kv = kv;
+        // Only now is the memory really free.
+        self.gpu.wait()?;
+        self.reserve(2048)
+    }
+
+    /// Make room for `tokens` positions, and keep the cached content. Without enough memory this
+    /// fails and the model works on as before.
     /// Steps recorded after this may not go past `tokens`.
     pub fn reserve(&mut self, tokens: usize) -> Result<()> {
-        self.reach = tokens;
         if tokens <= self.capacity {
+            self.reach = tokens;
             return Ok(());
         }
         let limit = self.context_limit();
         ensure!(tokens <= limit, "the context is full: {tokens} tokens, the model supports {limit}");
-        let cap = tokens.next_power_of_two().clamp(2048, limit);
+        let cap = if tokens <= 2 * GROWTH { tokens.next_power_of_two().max(2048) } else { tokens.next_multiple_of(GROWTH) };
+        let cap = cap.min(limit);
+        // The graph holds on to the old caches.
+        self.graph = Graph::default();
+        let grown = self.grow(cap);
+        if grown.is_ok() {
+            self.capacity = cap;
+            self.reach = tokens;
+        }
+        // After a failure some caches have more room than the others, which does no harm.
+        self.build();
+        grown
+    }
+
+    /// Replace the caches by larger ones, one after the other, so that at most one exists twice.
+    fn grow(&mut self, cap: usize) -> Result<()> {
         // Room for a rejected draft past the last committed token.
         let slots = cap + 64;
         let gpu = self.gpu.clone();
         let d = self.cfg.attn.head_dim;
-        let words = self.kv.words(d);
-        let make = |kv_heads: usize, slots: usize| Cache {
-            k: gpu.storage(MemKind::KvCache, "keys", (slots * kv_heads * words * 4) as u64),
-            v: gpu.storage(MemKind::KvCache, "values", (slots * kv_heads * words * 4) as u64),
-            slots,
+        let [k_words, v_words] = self.kv.words(d);
+        let make = |kv_heads: usize, slots: usize| {
+            gpu.fitting(|| Cache {
+                k: gpu.storage(MemKind::KvCache, "keys", (slots * kv_heads * k_words * 4) as u64),
+                v: gpu.storage(MemKind::KvCache, "values", (slots * kv_heads * v_words * 4) as u64),
+                slots,
+            })
         };
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        let mut grow = |old: Option<&Cache>, kv_heads| {
-            let new = make(kv_heads, slots);
-            if let Some(old) = old {
-                enc.copy_buffer_to_buffer(old.k.raw(), 0, new.k.raw(), 0, old.k.size());
-                enc.copy_buffer_to_buffer(old.v.raw(), 0, new.v.raw(), 0, old.v.size());
-            }
-            new
+        let replace = |old: &mut Cache, kv_heads| -> Result<()> {
+            let new = make(kv_heads, slots)?;
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(old.k.raw(), 0, new.k.raw(), 0, old.k.size());
+            enc.copy_buffer_to_buffer(old.v.raw(), 0, new.v.raw(), 0, old.v.size());
+            gpu.queue.submit([enc.finish()]);
+            *old = new;
+            // Frees the old one.
+            gpu.wait()
         };
         let kvh = self.cfg.attn.kv_heads;
         // The window plus one full batch.
         let sliding_slots = self.cfg.sliding_window + MAX_BATCH;
+        let conv = || {
+            gpu.storage(MemKind::ConvState, "conv ring", (CONV_SLOTS * self.cfg.hidden * 4) as u64)
+        };
         if self.caches.is_empty() {
-            for l in &self.layers {
-                self.caches.push(match l.kind {
-                    LayerKind::Full => Ok(grow(None, kvh)),
-                    LayerKind::Sliding => Ok(make(kvh, sliding_slots)),
-                    LayerKind::Conv => Err(gpu.storage(
-                        MemKind::ConvState,
-                        "conv ring",
-                        (CONV_SLOTS * self.cfg.hidden * 4) as u64,
-                    )),
-                });
+            let new = self.layers.iter().map(|l| {
+                Ok(match l.kind {
+                    LayerKind::Full => Ok(make(kvh, slots)?),
+                    LayerKind::Sliding => Ok(make(kvh, sliding_slots)?),
+                    LayerKind::Conv => Err(gpu.fitting(conv)?),
+                })
+            });
+            self.caches = new.collect::<Result<_>>()?;
+            if let Some(d) = &self.draft {
+                self.draft_caches =
+                    (0..d.cfg.layers).map(|_| make(d.cfg.attn.kv_heads, slots)).collect::<Result<_>>()?;
             }
-        } else {
-            for (l, c) in self.layers.iter().zip(&mut self.caches) {
-                if let (LayerKind::Full, Ok(c)) = (l.kind, c) {
-                    *c = grow(Some(c), kvh);
-                }
+        }
+        if gpu.matrix_units {
+            // Scores are computed for pairs of tiles, which read past the last position.
+            let longest = cap.max(sliding_slots);
+            let longest = if gpu.wide_matrices { longest } else { longest.min(TILED_CONTEXT) };
+            let tiled = longest + 16 + SPAN;
+            let bytes = (tiled * kvh * d * 2) as u64;
+            if bytes > self.s.key_tiles.size() {
+                [self.s.key_tiles, self.s.value_tiles] = gpu.fitting(|| {
+                    ["key tiles", "value tiles"].map(|name| gpu.storage(MemKind::Scratch, name, bytes))
+                })?;
+                gpu.wait()?;
+            }
+            if !gpu.wide_matrices {
+                let least = weight_bytes(MAX_BATCH as u32, tiled as u32) * LEAST_HEADS as u64;
+                let bytes = least.max(WEIGHTS_AT_ONCE);
+                [self.s.weights, self.s.peaks] = gpu.fitting(|| {
+                    [("attention weights", bytes), ("attention peaks", bytes / 8)]
+                        .map(|(name, bytes)| gpu.storage(MemKind::Scratch, name, bytes))
+                })?;
+            }
+        }
+        for (l, c) in self.layers.iter().zip(&mut self.caches) {
+            if let (LayerKind::Full, Ok(c)) = (l.kind, c)
+                && c.slots < slots
+            {
+                replace(c, kvh)?;
             }
         }
         if let Some(d) = &self.draft {
-            let old = std::mem::take(&mut self.draft_caches);
-            self.draft_caches =
-                (0..d.cfg.layers).map(|i| grow(old.get(i), d.cfg.attn.kv_heads)).collect();
+            for c in self.draft_caches.iter_mut().filter(|c| c.slots < slots) {
+                replace(c, d.cfg.attn.kv_heads)?;
+            }
         }
-        gpu.queue.submit([enc.finish()]);
-        if gpu.matrix_units {
-            // Scores are computed for pairs of tiles, which read past the last position.
-            let tiled = cap.max(sliding_slots).min(TILED_CONTEXT) + 16 + SPAN;
-            let bytes = (tiled * kvh * d * 2) as u64;
-            self.s.key_tiles = gpu.storage(MemKind::Scratch, "key tiles", bytes);
-            self.s.value_tiles = gpu.storage(MemKind::Scratch, "value tiles", bytes);
-            let least = weight_bytes(MAX_BATCH as u32, tiled as u32) * LEAST_HEADS as u64;
-            let bytes = least.max(WEIGHTS_AT_ONCE);
-            self.s.weights = gpu.storage(MemKind::Scratch, "attention weights", bytes);
-            self.s.peaks = gpu.storage(MemKind::Scratch, "attention peaks", bytes / 8);
-        }
-        self.capacity = cap;
-        self.build();
+        // Only a test: it is freed at once.
+        gpu.fitting(|| gpu.storage(MemKind::Scratch, "spare", SPARE))?;
+        gpu.wait()?;
         Ok(())
     }
 
@@ -823,7 +887,9 @@ impl GpuModel {
         let s = &self.s;
         let mut bufs = vec![(1, &s.y), (3, &s.rope), (4, &s.state), (5, &s.q), (6, &c.k), (7, &c.v)];
         bufs.extend(norms.map(|n| (2, n)));
-        let defs = [("KV_LEVELS_F", self.kv.levels().to_bits()), ("NORM", norms.is_some() as u32), ("EPS_F", eps.to_bits())];
+        // The largest code.
+        let [k_levels, v_levels] = self.kv.bits().map(|bits| if bits == 4 { 7f32 } else { 127.0 }.to_bits());
+        let defs = [("K_LEVELS_F", k_levels), ("V_LEVELS_F", v_levels), ("NORM", norms.is_some() as u32), ("EPS_F", eps.to_bits())];
         Op {
             label: "rope+kv",
             dims: Dims::TokensBy(heads + kv_heads),
@@ -838,9 +904,10 @@ impl GpuModel {
     }
 
     /// What kv.wgsl has to know.
-    fn kv_defs(&self) -> [(&'static str, u32); 3] {
+    fn kv_defs(&self) -> [(&'static str, u32); 4] {
         let d = self.cfg.attn.head_dim as u32;
-        [("KV_BITS", self.kv.bits()), ("HD", d), ("STAGES", d.trailing_zeros())]
+        let [k, v] = self.kv.bits();
+        [("K_BITS", k), ("V_BITS", v), ("HD", d), ("STAGES", d.trailing_zeros())]
     }
 
     fn attention(&self, c: &Cache, heads: u32, kv_heads: u32, window: u32, gate: Option<(u32, u32)>, block: u32) -> Op {
@@ -848,6 +915,7 @@ impl GpuModel {
         let (y_stride, gate_offset) = gate.unwrap_or_default();
         let kv = self.kv_defs();
         let d = self.cfg.attn.head_dim as u32;
+        let head_dim = ("HD", d);
         let scale = ("SCALE_F", ((1.0 / (d as f64).sqrt()) as f32).to_bits());
         let stage = |combine: bool, split: bool, tokens: u32| {
             let mut bufs = vec![(4, &s.state), (8, &s.parts)];
@@ -860,17 +928,18 @@ impl GpuModel {
             self.stage(
                 Kernel::Attention,
                 &[
-                    kv[0],
-                    kv[1],
-                    kv[2],
-                    scale,
-                    ("GATE", gate.is_some() as u32),
-                    ("CAUSAL", (block == 0) as u32),
-                    ("BLOCK", block),
-                    ("COMBINE", combine as u32),
-                    ("SPLIT", split as u32),
-                    ("TOKENS", tokens),
-                ],
+                    &kv[..],
+                    &[
+                        scale,
+                        ("GATE", gate.is_some() as u32),
+                        ("CAUSAL", (block == 0) as u32),
+                        ("BLOCK", block),
+                        ("COMBINE", combine as u32),
+                        ("SPLIT", split as u32),
+                        ("TOKENS", tokens),
+                    ],
+                ]
+                .concat(),
                 &[heads, kv_heads, c.slots as u32, window, heads * d / 32, y_stride, gate_offset, 0],
                 &bufs,
             )
@@ -883,27 +952,27 @@ impl GpuModel {
                 let shape = [("STEP", step), ("TILES", score_tiles), ("MIX", MIX_TILES), ("OWN", MIX_PIECES)];
                 let params = [heads, kv_heads, c.slots as u32, window, 0, 0, 0, first];
                 let bufs = [&[(1, &s.weights), (4, &s.state)], bufs].concat();
-                self.stage(Kernel::AttentionUnits, &[&shape[..], &[kv[1], scale]].concat(), &params, &bufs)
+                self.stage(Kernel::AttentionUnits, &[&shape[..], &[head_dim, scale]].concat(), &params, &bufs)
             };
             let peaks = (2, &s.peaks);
             let plain = ("PLAIN", self.gpu.wide_matrices as u32);
             let wide = self.gpu.wide_matrices.then(|| {
                 // Long heads need more registers, which leaves less for the rest.
                 let tokens = if d < 256 { 64 } else { 32 };
-                let shape = [("TOKENS", tokens), ("SPAN", tokens), ("LANES", 128), kv[1], scale];
+                let shape = [("TOKENS", tokens), ("SPAN", tokens), ("LANES", 128), head_dim, scale];
                 let bufs = [(4, &s.state), queries, keys, values, (8, &s.parts)];
                 (self.stage(Kernel::AttentionWide, &shape, &params, &bufs), tokens)
             });
             Units {
                 cache: self.stage(
                     Kernel::AttentionTiles,
-                    &[kv[0], kv[1], kv[2], ("QUERIES", 0), plain],
+                    &[&kv[..], &[("QUERIES", 0), plain]].concat(),
                     &params,
                     &[(2, &c.k), (3, &c.v), (4, &s.state), keys, values],
                 ),
                 queries: self.stage(
                     Kernel::AttentionTiles,
-                    &[kv[0], kv[1], kv[2], ("QUERIES", 1), plain],
+                    &[&kv[..], &[("QUERIES", 1), plain]].concat(),
                     &params,
                     &[(1, &s.q), queries],
                 ),
@@ -1421,15 +1490,22 @@ impl GpuModel {
     }
 
     /// Put back part `i` of `export`. With `early`, the rolling state is the early one.
-    pub fn import(&self, i: usize, data: &[u8], early: bool) {
+    pub fn import(&self, i: usize, data: &[u8], early: bool) -> Result<()> {
         let fixed = self.positions(0);
         let rolling = self.rolling();
         let to = match i.checked_sub(fixed.len()) {
             None => fixed[i].0,
             Some(r) if early == (r >= rolling.len()) => rolling[r % rolling.len()],
-            Some(_) => return,
+            Some(_) => return Ok(()),
         };
-        self.gpu.queue.write_buffer(to.raw(), 0, data);
+        // Small pieces, each finished before the next one: with a long prompt the memory is
+        // nearly full, and the copies on their way take some of it too.
+        for (i, piece) in data.chunks(UPLOAD).enumerate() {
+            self.gpu.queue.write_buffer(to.raw(), (i * UPLOAD) as u64, piece);
+            self.gpu.queue.submit([]);
+            self.gpu.wait()?;
+        }
+        Ok(())
     }
 
     /// Blocking read of a buffer. For tests, tools and the sampling path.

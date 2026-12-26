@@ -22,7 +22,7 @@ kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model
 
   --model <name or file>          a name from `models`, or a GGUF file (default: lfm3:1.7b)
   --draft adaptive|always|off     DFlash 2 speculative decoding (default: adaptive)
-  --kv f16|q8|q4                  conversation cache format (default: q8)
+  --kv f16|q8|mixed|q4            conversation cache format (default: q8)
   --device <n>                    GPU number from `devices`
   --max <n>                       longest reply in tokens (run: 4096, bench: 384)
   --runs <n>                      timed runs of each prompt (default: 3)
@@ -82,6 +82,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
                 o.kv = match value()?.as_str() {
                     "f16" => KvPrecision::F16,
                     "q8" => KvPrecision::Q8,
+                    "mixed" => KvPrecision::Mixed,
                     "q4" => KvPrecision::Q4,
                     v => bail!("unknown --kv {v}"),
                 }

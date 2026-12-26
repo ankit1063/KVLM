@@ -73,11 +73,19 @@ pub struct Gpu {
     memory: Mutex<MemoryUse>,
 }
 
+/// How much of the memory that the system grants us we use, in percent.
+const MEMORY_SHARE: u8 = 97;
+
 fn adapters() -> Vec<wgpu::Adapter> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
         // Checks every indirect dispatch with an extra shader. Ours never exceed the limits.
         flags: wgpu::InstanceFlags::from_build_config() - wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
+        // Without this the driver moves what does not fit to main memory, and everything crawls.
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
+            for_resource_creation: Some(MEMORY_SHARE),
+            for_device_loss: None,
+        },
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let mut all = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
@@ -139,7 +147,9 @@ impl Gpu {
             label: Some("kvlm"),
             required_features: (have & wanted) | wanted_units,
             required_limits: limits,
-            memory_hints: wgpu::MemoryHints::Performance,
+            // Caches of long prompts need nearly all of the memory. With the usual blocks of 64 MB
+            // and more, a gigabyte of it was left unused at the ends of the blocks.
+            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 8 << 20..8 << 20 },
             // SAFETY: the only experimental features asked for are cooperative matrices and, for
             // wide.rs, finished SPIR-V. The kernels stay inside their buffers and use matrices
             // from uniform control flow.
@@ -307,6 +317,20 @@ impl Gpu {
             compilation_options: Default::default(),
             cache: None,
         })
+    }
+
+    /// Run `make`, which allocates buffers, and check that all of them fit in the GPU's memory.
+    pub(crate) fn fitting<T>(&self, make: impl FnOnce() -> T) -> Result<T> {
+        // Whatever touches a buffer that did not fit is reported as invalid.
+        let invalid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let full = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let made = make();
+        let (full, invalid) = (pollster::block_on(full.pop()), pollster::block_on(invalid.pop()));
+        ensure!(full.is_none(), "not enough free memory on the {} ({:.1} GB used so far)", self.info.name, self.memory().total() as f64 / 1e9);
+        if let Some(e) = invalid {
+            anyhow::bail!("{e}");
+        }
+        Ok(made)
     }
 
     pub fn wait(&self) -> Result<()> {

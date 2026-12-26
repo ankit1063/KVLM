@@ -24,32 +24,36 @@ fn store(cache_k: bool, i: u32, v: u32) {
 }
 
 // Encode the values in tmp into one cache entry.
-fn encode(li: u32, cache_k: bool, entry: u32) {
-//#if KV_BITS == 16
+fn encode(li: u32, cache_k: bool, at: u32) {
+    let entry = at * select(V_WORDS, K_WORDS, cache_k);
+//#if V_BITS == 16
     store(cache_k, entry + li, pack2x16float(vec2<f32>(tmp[li * 2u], tmp[li * 2u + 1u])));
 //#else
+    let bits = select(V_BITS, K_BITS, cache_k);
+    let codes = select(V_CODES, K_CODES, cache_k);
+    let levels = select(V_LEVELS, K_LEVELS, cache_k);
     peak[li] = max(abs(tmp[li * 2u]), abs(tmp[li * 2u + 1u]));
     workgroupBarrier();
     if (li < BLOCKS32) {
         var m = 0.0;
         for (var i = 0u; i < 16u; i++) { m = max(m, peak[li * 16u + i]); }
         // Round-trip through f16 so encoder and decoder agree on the scale.
-        words[li] = bitcast<u32>(unpack2x16float(pack2x16float(vec2<f32>(m / KV_LEVELS, 0.0))).x);
+        words[li] = bitcast<u32>(unpack2x16float(pack2x16float(vec2<f32>(m / levels, 0.0))).x);
     }
     workgroupBarrier();
-    let per = 32u / KV_BITS;
-    if (li < CODE_WORDS) {
+    let per = 32u / bits;
+    if (li < codes) {
         var word = 0u;
         for (var i = 0u; i < per; i++) {
             let j = li * per + i;
             let s = bitcast<f32>(words[j >> 5u]);
-            let c = clamp(round(select(0.0, tmp[j] / s, s > 0.0)), -KV_LEVELS, KV_LEVELS);
-            word |= (u32(i32(c)) & ((1u << KV_BITS) - 1u)) << (i * KV_BITS);
+            let c = clamp(round(select(0.0, tmp[j] / s, s > 0.0)), -levels, levels);
+            word |= (u32(i32(c)) & ((1u << bits) - 1u)) << (i * bits);
         }
         store(cache_k, entry + li, word);
     }
     if (li < (BLOCKS32 + 1u) / 2u) {
-        store(cache_k, entry + CODE_WORDS + li,
+        store(cache_k, entry + codes + li,
             pack2x16float(vec2<f32>(bitcast<f32>(words[li * 2u]), bitcast<f32>(words[li * 2u + 1u]))));
     }
     workgroupBarrier();
@@ -63,7 +67,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let is_q = wg.y < p.heads;
     let kv = wg.y - p.heads;
     let src = t * p.y_stride + select(p.k_offset + kv * HD, wg.y * HD, is_q);
-    let entry = ((pos % p.slots) * p.kv_heads + kv) * KV_WORDS;
+    let entry = ((pos % p.slots) * p.kv_heads + kv);
 
     var a = y[src + li];
     var b = y[src + li + HALF];
@@ -88,7 +92,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     tmp[li] = ra;
     tmp[li + HALF] = rb;
     workgroupBarrier();
+//#if K_BITS == 4
     rotate(li);
+//#endif
     if (is_q) {
         let d = (t * p.heads + wg.y) * HD;
         q[d + li] = tmp[li];

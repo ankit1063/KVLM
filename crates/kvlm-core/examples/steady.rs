@@ -1,5 +1,5 @@
 //! Developer tool: does the same step always take the same time?
-//! `steady model.gguf [seconds] [context length] [idle] [batch]`
+//! `steady model.gguf [seconds] [context length] [idle] [batch] [f16|q8|mixed|q4]`
 //! `idle` seconds pass after the first step.
 //!
 //! Repeats one prompt batch and splits its time into work on the GPU and everything else. Then it
@@ -13,7 +13,13 @@ fn main() -> anyhow::Result<()> {
     let past: usize = a.get(2).map_or(2048, |s| s.parse().unwrap());
     let batch: usize = a.get(4).map_or(256, |s| s.parse().unwrap());
     let g = Gguf::open(&a[0])?;
-    let mut m = GpuModel::load(Gpu::new(None)?, &g, None, KvPrecision::Q8, |_| {})?;
+    let kv = match a.get(5).map(String::as_str) {
+        Some("f16") => KvPrecision::F16,
+        Some("mixed") => KvPrecision::Mixed,
+        Some("q4") => KvPrecision::Q4,
+        _ => KvPrecision::Q8,
+    };
+    let mut m = GpuModel::load(Gpu::new(None)?, &g, None, kv, |_| {})?;
     m.reserve(past + 256)?;
     let pass = Pass::Prompt { n: batch, sample: false };
     let mut all = vec![];

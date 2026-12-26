@@ -160,14 +160,14 @@ fn settings(s: &App, t: &Theme) -> El {
             .child(text(note).font(LABEL).color(k.c.text_muted).wrap())
     };
     const SPEC: [Speculation; 3] = [Speculation::Adaptive, Speculation::Always, Speculation::Off];
-    const KV: [KvPrecision; 3] = [KvPrecision::F16, KvPrecision::Q8, KvPrecision::Q4];
+    const KV: [KvPrecision; 4] = [KvPrecision::F16, KvPrecision::Q8, KvPrecision::Mixed, KvPrecision::Q4];
     let spec = SegmentedControl::new(&["Automatic", "Always", "Off"], SPEC.iter().position(|v| *v == s.speculation))
         .key("speculation")
         .label("Drafting")
         .width(Some(INNER))
         .on_pick(|s: &mut App, i, _: &mut Tx| s.speculation = SPEC[i])
         .build(k);
-    let kv = SegmentedControl::new(&["16-bit", "8-bit", "4-bit"], KV.iter().position(|v| *v == s.kv))
+    let kv = SegmentedControl::new(&["16-bit", "8-bit", "8 + 4", "4-bit"], KV.iter().position(|v| *v == s.kv))
         .key("kv")
         .label("Conversation memory")
         .width(Some(INNER))
@@ -200,7 +200,7 @@ fn settings(s: &App, t: &Theme) -> El {
             "Small exact networks answer mazes, Sudoku, Tower of Hanoi and similar puzzles. Every answer is checked.",
             solvers,
         ))
-        .child(row_of("Conversation memory", "Fewer bits use less memory. Changing this reloads the model.", kv))
+        .child(row_of("Conversation memory", "Fewer bits use less memory. When a long text does not fit with 8 bits, KVLM uses 8 + 4 for it. Changing this reloads the model.", kv))
         .child(row_of(
             &format!("Temperature {:.2}", s.temperature),
             "0 always picks the likeliest word. Higher is more varied.",

@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
     let kv = match a.get(3).map(String::as_str) {
         Some("q8") => KvPrecision::Q8,
         Some("q4") => KvPrecision::Q4,
+        Some("mixed") => KvPrecision::Mixed,
         _ => KvPrecision::F16,
     };
     let past: usize = a.get(4).map_or(0, |s| s.parse().unwrap());

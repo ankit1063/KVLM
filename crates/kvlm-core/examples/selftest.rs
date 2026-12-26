@@ -33,7 +33,7 @@ fn main() -> anyhow::Result<()> {
     ];
     let mut kls: Vec<(KvPrecision, f64, f64, f64)> = vec![];
     let mut base: Vec<Vec<f32>> = vec![];
-    for kv in [KvPrecision::F16, KvPrecision::Q8, KvPrecision::Q4] {
+    for kv in [KvPrecision::F16, KvPrecision::Q8, KvPrecision::Mixed, KvPrecision::Q4] {
         let mut e = load(kv)?;
         let mut same = 0;
         let (mut tok, mut sec, mut rounds, mut acc) = (0, 0.0, 0, 0);

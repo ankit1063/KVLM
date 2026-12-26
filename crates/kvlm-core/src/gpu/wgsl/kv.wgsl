@@ -1,12 +1,15 @@
-// KV cache element formats. One entry is the HD values of one head at one position. HD is a
-// multiple of 32, mostly 128, which gives:
-//   KV_BITS 16: 64 words of f16 pairs
-//   KV_BITS 8:  32 words of i8,     then 2 words with four f16 scales (one per 32 values)
-//   KV_BITS 4:  16 words of nibbles, then 2 words with four f16 scales
+// KV cache element formats. One entry is the HD values of one head at one position. Keys have
+// K_BITS and values V_BITS bits. HD is a multiple of 32, mostly 128, which gives:
+//   16 bits: 64 words of f16 pairs
+//   8 bits:  32 words of i8,     then 2 words with four f16 scales (one per 32 values)
+//   4 bits:  16 words of nibbles, then 2 words with four f16 scales
+// Keys never have fewer bits than values: they need them more.
 const QUADS: u32 = HD / 4u;
 const BLOCKS32: u32 = HD / 32u;
-const CODE_WORDS: u32 = HD * KV_BITS / 32u;
-const KV_WORDS: u32 = CODE_WORDS + select((BLOCKS32 + 1u) / 2u, 0u, KV_BITS == 16u);
+const K_CODES: u32 = HD * K_BITS / 32u;
+const V_CODES: u32 = HD * V_BITS / 32u;
+const K_WORDS: u32 = K_CODES + select((BLOCKS32 + 1u) / 2u, 0u, K_BITS == 16u);
+const V_WORDS: u32 = V_CODES + select((BLOCKS32 + 1u) / 2u, 0u, V_BITS == 16u);
 
 // 4-bit entries are rotated by a Walsh-Hadamard transform before quantisation (the idea of
 // QuaRot, arXiv 2404.00456). It spreads outliers over all 128 values, so 15 levels lose less.
@@ -16,7 +19,7 @@ const KV_WORDS: u32 = CODE_WORDS + select((BLOCKS32 + 1u) / 2u, 0u, KV_BITS == 1
 var<workgroup> tmp: array<f32, HD>;
 
 fn rotate(li: u32) {
-//#if KV_BITS == 4
+//#if V_BITS == 4
     for (var s = 0u; s < STAGES; s++) {
         if (li < HD / 2u) {
             let i = ((li >> s) << (s + 1u)) | (li & ((1u << s) - 1u));
