@@ -12,6 +12,13 @@ Written in Rust, with a desktop app that shows what the engine does while it wri
 
 [Muse Glimmer 30B](#a-30b-model-on-an-8-gb-laptop-card) · [Download](#download) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Use it like Ollama](#use-kvlm-in-place-of-ollama) · [Limits](LIMITATIONS.md)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/multipliers-dark.svg">
+  <img src="docs/images/multipliers-light.svg" width="100%" alt="KVLM is up to 9.9 times as fast as Ollama. Editing a text: 9.9 times, Gemma 3 4B. Writing answers: 2.6 times, Qwen3 8B. Reading a long prompt: 2.6 times as fast as llama.cpp, Muse Glimmer 1.5 30B. First word: 2.2 times as quick, LFM3 1.7B.">
+</picture>
+
+<sub>KVLM's best result for each task, measured on a laptop RTX 4070 with the same model files. Against Ollama over all six models: editing 1.5 to 9.9 times as fast, writing 1.0 to 2.6 times.<br>Reading long prompts with Qwen3 is slower than in llama.cpp. <a href="#benchmarks">All numbers</a></sub>
+
 </div>
 
 ## A 30B model on an 8 GB laptop card

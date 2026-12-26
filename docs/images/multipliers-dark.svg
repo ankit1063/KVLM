@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 250" width="880" height="250" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" text-anchor="middle" role="img" aria-label="KVLM: up to 9.9 times as fast as Ollama. 9.9× Editing a text, against Ollama, Gemma 3 4B; 2.6× Writing answers, against Ollama, Qwen3 8B; 2.6× Reading a long prompt, against llama.cpp, Muse Glimmer 1.5 30B; 2.2× Quicker first word, against Ollama, LFM3 1.7B">
+<rect x=".5" y=".5" width="879" height="249" rx="12" fill="#0d1117" stroke="#30363d"/>
+<text x="440.0" y="50" font-size="28" font-weight="700" fill="#efefef">Up to 9.9 times as fast as Ollama</text>
+<line x1="24" x2="856" y1="76" y2="76" stroke="#30363d"/>
+<text x="128" y="142" font-size="46" font-weight="700" fill="#338ced">9.9×</text>
+<text x="128" y="172" font-size="16" font-weight="600" fill="#efefef">Editing a text</text>
+<text x="128" y="196" font-size="13" fill="#9c9c9c">against Ollama</text>
+<text x="128" y="216" font-size="13" fill="#9c9c9c">Gemma 3 4B</text>
+<line x1="232" x2="232" y1="98" y2="226" stroke="#30363d"/>
+<text x="336" y="142" font-size="46" font-weight="700" fill="#338ced">2.6×</text>
+<text x="336" y="172" font-size="16" font-weight="600" fill="#efefef">Writing answers</text>
+<text x="336" y="196" font-size="13" fill="#9c9c9c">against Ollama</text>
+<text x="336" y="216" font-size="13" fill="#9c9c9c">Qwen3 8B</text>
+<line x1="440" x2="440" y1="98" y2="226" stroke="#30363d"/>
+<text x="544" y="142" font-size="46" font-weight="700" fill="#338ced">2.6×</text>
+<text x="544" y="172" font-size="16" font-weight="600" fill="#efefef">Reading a long prompt</text>
+<text x="544" y="196" font-size="13" fill="#9c9c9c">against llama.cpp</text>
+<text x="544" y="216" font-size="13" fill="#9c9c9c">Muse Glimmer 1.5 30B</text>
+<line x1="648" x2="648" y1="98" y2="226" stroke="#30363d"/>
+<text x="752" y="142" font-size="46" font-weight="700" fill="#338ced">2.2×</text>
+<text x="752" y="172" font-size="16" font-weight="600" fill="#efefef">Quicker first word</text>
+<text x="752" y="196" font-size="13" fill="#9c9c9c">against Ollama</text>
+<text x="752" y="216" font-size="13" fill="#9c9c9c">LFM3 1.7B</text>
+</svg>
