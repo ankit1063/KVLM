@@ -3,7 +3,7 @@
 //! This is the correctness oracle: no cache, no quantised arithmetic, one function per
 //! equation. The GPU kernels are tested against it. It is far too slow for chatting.
 
-use crate::config::{AttnShape, DraftConfig, LayerKind, ModelConfig};
+use crate::config::{Activation, AttnShape, DraftConfig, LayerKind, ModelConfig, rope_freqs};
 use crate::gguf::{Gguf, dequantize};
 use anyhow::Result;
 use rayon::prelude::*;
@@ -83,24 +83,14 @@ fn normed(g: &Gguf, name: &str, x: &Mat, eps: f32) -> Result<Mat> {
     Ok(y)
 }
 
-/// Rotary angles per pair: `1 / (base^(2i/d) * factor)`.
-pub fn rope_freqs(base: f32, head_dim: usize, factors: Option<&[f32]>) -> Vec<f32> {
-    (0..head_dim / 2)
-        .map(|i| {
-            let f = factors.map_or(1.0, |f| f[i]);
-            1.0 / (base.powf(2.0 * i as f32 / head_dim as f32) * f)
-        })
-        .collect()
-}
-
-/// Rotate `(v[i], v[i + d/2])` pairs (the "NeoX" layout).
-fn rope(x: &mut Mat, head_dim: usize, positions: &[usize], freqs: &[f32]) {
+/// Rotate `(v[i], v[i + d/2])` pairs (the "NeoX" layout), or `(v[2i], v[2i + 1])` for `neighbours`.
+fn rope(x: &mut Mat, head_dim: usize, positions: &[usize], freqs: &[f32], neighbours: bool) {
     for (t, &pos) in positions.iter().enumerate() {
         for head in x.row_mut(t).chunks_exact_mut(head_dim) {
-            let (a, b) = head.split_at_mut(head_dim / 2);
-            for i in 0..head_dim / 2 {
-                let (s, c) = (pos as f32 * freqs[i]).sin_cos();
-                (a[i], b[i]) = (a[i] * c - b[i] * s, a[i] * s + b[i] * c);
+            for (i, f) in freqs.iter().enumerate() {
+                let (a, b) = if neighbours { (2 * i, 2 * i + 1) } else { (i, i + head_dim / 2) };
+                let (s, c) = (pos as f32 * f).sin_cos();
+                (head[a], head[b]) = (head[a] * c - head[b] * s, head[a] * s + head[b] * c);
             }
         }
     }
@@ -129,10 +119,14 @@ fn attention(s: AttnShape, q: &Mat, k: &Mat, v: &Mat, visible: impl Fn(usize, us
     out
 }
 
-fn swiglu(g: &Gguf, p: &str, x: &Mat) -> Result<Mat> {
+fn swiglu(g: &Gguf, p: &str, x: &Mat, curve: Activation) -> Result<Mat> {
     let mut a = matmul(g, &format!("{p}.ffn_gate.weight"), x)?;
     let b = matmul(g, &format!("{p}.ffn_up.weight"), x)?;
-    a.d.iter_mut().zip(&b.d).for_each(|(a, b)| *a = *a / (1.0 + (-*a).exp()) * b);
+    let part = |v: f32| match curve {
+        Activation::Silu => 1.0 / (1.0 + (-v).exp()),
+        Activation::Gelu => 0.5 + 0.5 * ((2.0 / std::f32::consts::PI).sqrt() * (v + 0.044715 * v * v * v)).tanh(),
+    };
+    a.d.iter_mut().zip(&b.d).for_each(|(a, b)| *a = *a * part(*a) * b);
     matmul(g, &format!("{p}.ffn_down.weight"), &a)
 }
 
@@ -156,11 +150,8 @@ pub struct TargetOutput {
 pub fn forward(g: &Gguf, c: &ModelConfig, tokens: &[u32]) -> Result<TargetOutput> {
     let pos: Vec<usize> = (0..tokens.len()).collect();
     let d = c.attn.head_dim;
-    let factors = g.tensor_f32("rope_freqs.weight")?;
-    let full = rope_freqs(c.rope_base, d, Some(&factors));
-    let sliding = rope_freqs(c.rope_base_sliding, d, None);
-
     let mut h = embed(g, tokens)?;
+    h.d.iter_mut().for_each(|v| *v *= c.embed_scale);
     let mut layer_inputs = Vec::new();
     for (il, kind) in c.layers.iter().enumerate() {
         layer_inputs.push(h.clone());
@@ -169,32 +160,39 @@ pub fn forward(g: &Gguf, c: &ModelConfig, tokens: &[u32]) -> Result<TargetOutput
         let mut y = if *kind == LayerKind::Conv {
             short_conv(g, c, &p, &x)?
         } else {
-            let freqs = if *kind == LayerKind::Full { &full } else { &sliding };
+            let freqs = if *kind == LayerKind::Full { &c.rope } else { &c.rope_sliding };
             let window = if *kind == LayerKind::Full { usize::MAX } else { c.sliding_window };
             let mut q = matmul(g, &format!("{p}.attn_q.weight"), &x)?;
             let mut k = matmul(g, &format!("{p}.attn_k.weight"), &x)?;
             let v = matmul(g, &format!("{p}.attn_v.weight"), &x)?;
-            rms_norm(&mut q, &g.tensor_f32(&format!("{p}.attn_q_norm.weight"))?, c.norm_eps);
-            rms_norm(&mut k, &g.tensor_f32(&format!("{p}.attn_k_norm.weight"))?, c.norm_eps);
-            rope(&mut q, d, &pos, freqs);
-            rope(&mut k, d, &pos, freqs);
+            if c.qk_norm {
+                rms_norm(&mut q, &g.tensor_f32(&format!("{p}.attn_q_norm.weight"))?, c.norm_eps);
+                rms_norm(&mut k, &g.tensor_f32(&format!("{p}.attn_k_norm.weight"))?, c.norm_eps);
+            }
+            rope(&mut q, d, &pos, freqs, c.rope_neighbours);
+            rope(&mut k, d, &pos, freqs, c.rope_neighbours);
             let mut a = attention(c.attn, &q, &k, &v, |t, p| p <= t && t - p < window);
-            // One sigmoid gate per head.
-            let gate = matmul(g, &format!("{p}.attn_gate.weight"), &x)?;
-            for (o, g) in a.d.chunks_exact_mut(d).zip(&gate.d) {
-                o.iter_mut().for_each(|v| *v /= 1.0 + (-g).exp());
+            if c.gated_attention {
+                let gate = matmul(g, &format!("{p}.attn_gate.weight"), &x)?;
+                for (o, g) in a.d.chunks_exact_mut(d).zip(&gate.d) {
+                    o.iter_mut().for_each(|v| *v /= 1.0 + (-g).exp());
+                }
             }
             matmul(g, &format!("{p}.attn_output.weight"), &a)?
         };
-        rms_norm(&mut y, &g.tensor_f32(&format!("{p}.post_attention_norm.weight"))?, c.norm_eps);
+        if c.post_norm {
+            rms_norm(&mut y, &g.tensor_f32(&format!("{p}.post_attention_norm.weight"))?, c.norm_eps);
+        }
         h = h.add(&y);
         let x = normed(g, &format!("{p}.ffn_norm.weight"), &h, c.norm_eps)?;
-        let mut y = swiglu(g, &p, &x)?;
-        rms_norm(&mut y, &g.tensor_f32(&format!("{p}.post_ffw_norm.weight"))?, c.norm_eps);
+        let mut y = swiglu(g, &p, &x, c.activation)?;
+        if c.post_norm {
+            rms_norm(&mut y, &g.tensor_f32(&format!("{p}.post_ffw_norm.weight"))?, c.norm_eps);
+        }
         h = h.add(&y);
     }
     let h = normed(g, "output_norm.weight", &h, c.norm_eps)?;
-    Ok(TargetOutput { logits: matmul(g, "token_embd.weight", &h)?, layer_inputs })
+    Ok(TargetOutput { logits: matmul(g, c.head, &h)?, layer_inputs })
 }
 
 /// `y = out(C * conv(B * x))`, a gated causal depthwise convolution.
@@ -293,8 +291,8 @@ pub fn draft(target: &Gguf, g: &Gguf, c: &DraftConfig, layer_inputs: &[Mat], anc
         let v = matmul(g, &format!("{p}.attn_v.weight"), &kv)?;
         rms_norm(&mut q, &g.tensor_f32(&format!("{p}.attn_q_norm.weight"))?, c.norm_eps);
         rms_norm(&mut k, &g.tensor_f32(&format!("{p}.attn_k_norm.weight"))?, c.norm_eps);
-        rope(&mut q, d, &block_pos, &freqs);
-        rope(&mut k, d, &all_pos, &freqs);
+        rope(&mut q, d, &block_pos, &freqs, false);
+        rope(&mut k, d, &all_pos, &freqs, false);
         let a = attention(c.attn, &q, &k, &v, |_, _| true);
         let y = matmul(g, &format!("{p}.attn_output.weight"), &a)?;
         h = h.add(&dynamic_conv(c, &y, &dynamic, &base, 1));
@@ -302,7 +300,7 @@ pub fn draft(target: &Gguf, g: &Gguf, c: &DraftConfig, layer_inputs: &[Mat], anc
         let x = normed(g, &format!("{p}.ffn_norm.weight"), &h, c.norm_eps)?;
         let dynamic = matmul(g, &format!("{p}.ffn_conv_proj.weight"), &x)?;
         let base = g.tensor_f32(&format!("{p}.ffn_conv_base"))?;
-        let y = swiglu(g, &p, &dynamic_conv(c, &x, &dynamic, &base, 0))?;
+        let y = swiglu(g, &p, &dynamic_conv(c, &x, &dynamic, &base, 0), Activation::Silu)?;
         h = h.add(&dynamic_conv(c, &y, &dynamic, &base, 1));
     }
     let h = normed(g, "output_norm.weight", &h, c.norm_eps)?;

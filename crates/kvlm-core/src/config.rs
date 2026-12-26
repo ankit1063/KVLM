@@ -2,6 +2,7 @@
 
 use crate::gguf::{Gguf, Value};
 use anyhow::{Context, Result, ensure};
+use std::collections::HashSet;
 
 /// What a decoder layer does with its normalised input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,9 +23,23 @@ pub struct AttnShape {
     pub head_dim: usize,
 }
 
-/// LFM3 target model.
+/// The curve of the gated feed-forward layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Silu,
+    /// The tanh approximation, as Gemma uses it.
+    Gelu,
+}
+
+/// Architectures (`general.architecture`) whose layers KVLM knows.
+pub const ARCHITECTURES: [&str; 5] = ["lfm3", "llama", "mistral3", "qwen3", "gemma3"];
+
+/// A decoder-only model: attention or convolution, then a gated feed-forward layer.
+///
+/// The families differ in a few switches. Most are read off the tensors in the file.
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    pub arch: String,
     pub name: String,
     pub hidden: usize,
     pub ffn: usize,
@@ -32,59 +47,208 @@ pub struct ModelConfig {
     pub norm_eps: f32,
     pub max_context: usize,
     pub attn: AttnShape,
+    /// 0 when no layer is [`LayerKind::Sliding`].
     pub sliding_window: usize,
+    /// 0 when no layer is [`LayerKind::Conv`].
     pub conv_kernel: usize,
-    pub rope_base: f32,
-    pub rope_base_sliding: f32,
+    /// Rotary angle per pair of a head's values, for full and for sliding attention.
+    pub rope: Vec<f32>,
+    pub rope_sliding: Vec<f32>,
+    pub activation: Activation,
+    /// Factor on the token embeddings.
+    pub embed_scale: f32,
+    /// Queries and keys are normalised per head.
+    pub qk_norm: bool,
+    /// One sigmoid gate per head on the output of attention.
+    pub gated_attention: bool,
+    /// The output of each layer is normalised before it is added.
+    pub post_norm: bool,
+    /// The queries and keys of Llama files pair neighbouring values for the rotary embedding,
+    /// everyone else's pair `i` with `i + head_dim / 2`. Rows are put in the second order.
+    pub rope_neighbours: bool,
+    /// The output matrix: the embedding table, or one of its own.
+    pub head: &'static str,
     pub layers: Vec<LayerKind>,
 }
 
 impl ModelConfig {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
-        let arch = g.get("general.architecture")?.as_str().unwrap_or_default();
-        ensure!(arch == "lfm3", "KVLM runs LFM3 models; this file has architecture '{arch}'");
-        let key = |k: &str| format!("lfm3.{k}");
+        let arch = g.get("general.architecture")?.as_str().unwrap_or_default().to_owned();
+        ensure!(
+            ARCHITECTURES.contains(&arch.as_str()),
+            "KVLM cannot run architecture '{arch}' yet. It runs {}",
+            ARCHITECTURES.join(", ")
+        );
+        let key = |k: &str| format!("{arch}.{k}");
+        let has = |t: &str| g.tensors.contains_key(t);
+        let opt = |k: &str| g.meta.get(&key(k));
+        let float = |k: &str| opt(k).and_then(Value::as_f32);
+        ensure!(opt("expert_count").and_then(Value::as_usize).unwrap_or(0) == 0, "KVLM cannot run mixtures of experts yet");
+
         let n_layers = g.usize(&key("block_count"))?;
-        let kv = g.get(&key("attention.head_count_kv"))?.as_array().context("head_count_kv is not a list")?;
-        let sliding = g.get(&key("attention.sliding_window_pattern"))?.as_array().context("missing window pattern")?;
+        let hidden = g.usize(&key("embedding_length"))?;
+        let heads = g.usize(&key("attention.head_count"))?;
+        // A single number, or one per layer where 0 stands for a convolution.
+        let kv: Vec<usize> = match opt("attention.head_count_kv") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_usize).collect(),
+            Some(v) => vec![v.as_usize().context("head_count_kv is not a number")?; n_layers],
+            None => vec![heads; n_layers],
+        };
+        let window = opt("attention.sliding_window").and_then(Value::as_usize).unwrap_or(0);
+        let sliding: Vec<bool> = match opt("attention.sliding_window_pattern") {
+            _ if window == 0 => vec![false; n_layers],
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_bool).collect(),
+            // Every so many layers, one sees the whole context.
+            Some(v) => (1..=n_layers).map(|i| i % v.as_usize().unwrap_or(1).max(1) != 0).collect(),
+            None if arch == "gemma3" => (1..=n_layers).map(|i| i % 6 != 0).collect(),
+            None => vec![true; n_layers],
+        };
         ensure!(kv.len() == n_layers && sliding.len() == n_layers, "per-layer lists do not match the layer count");
         let layers: Vec<_> = kv
             .iter()
-            .zip(sliding)
-            .map(|(kv, sw)| match (kv.as_usize(), sw.as_bool()) {
-                (Some(0), _) => LayerKind::Conv,
-                (_, Some(true)) => LayerKind::Sliding,
+            .zip(&sliding)
+            .map(|(&kv, &sliding)| match (kv, sliding) {
+                (0, _) => LayerKind::Conv,
+                (_, true) => LayerKind::Sliding,
                 _ => LayerKind::Full,
             })
             .collect();
+
+        let attn = AttnShape {
+            heads,
+            kv_heads: kv.iter().copied().max().unwrap_or(0),
+            head_dim: opt("attention.key_length").and_then(Value::as_usize).unwrap_or(hidden / heads.max(1)),
+        };
+        attn.validate()?;
+        let mut max_context = g.usize(&key("context_length"))?;
+        let base = float("rope.freq_base").or(float("rope.global.freq_base")).unwrap_or(10000.0);
+        let base_sliding = float("rope.freq_base_swa").or(float("rope.local.freq_base")).unwrap_or(match arch.as_str() {
+            "gemma3" => 10000.0,
+            _ => base,
+        });
+        let factors = if has("rope_freqs.weight") {
+            Some(g.tensor_f32("rope_freqs.weight")?)
+        } else {
+            let (factors, limit) = rope_factors(&arch, g, base, attn.head_dim)?;
+            max_context = max_context.min(limit);
+            factors
+        };
+
         let cfg = Self {
-            name: g.meta.get("general.name").and_then(Value::as_str).unwrap_or("LFM3").to_owned(),
-            hidden: g.usize(&key("embedding_length"))?,
+            name: g.meta.get("general.name").and_then(Value::as_str).unwrap_or(&arch).to_owned(),
+            hidden,
             ffn: g.usize(&key("feed_forward_length"))?,
             vocab: g.tensor("token_embd.weight")?.0.rows,
             norm_eps: g.f32(&key("attention.layer_norm_rms_epsilon"))?,
-            max_context: g.usize(&key("context_length"))?,
-            attn: AttnShape {
-                heads: g.usize(&key("attention.head_count"))?,
-                kv_heads: kv.iter().filter_map(Value::as_usize).max().unwrap_or(0),
-                head_dim: g.usize(&key("attention.key_length"))?,
-            },
-            sliding_window: g.usize(&key("attention.sliding_window"))?,
-            conv_kernel: g.usize(&key("shortconv.l_cache"))?,
-            rope_base: g.f32(&key("rope.freq_base"))?,
-            rope_base_sliding: g.f32(&key("rope.freq_base_swa"))?,
+            max_context,
+            attn,
+            sliding_window: if sliding.contains(&true) { window } else { 0 },
+            conv_kernel: if kv.contains(&0) { g.usize(&key("shortconv.l_cache"))? } else { 0 },
+            rope: rope_freqs(base, attn.head_dim, factors.as_deref()),
+            rope_sliding: rope_freqs(base_sliding, attn.head_dim, None),
+            activation: if arch == "gemma3" { Activation::Gelu } else { Activation::Silu },
+            embed_scale: if arch == "gemma3" { (hidden as f32).sqrt() } else { 1.0 },
+            qk_norm: has_any(g, "attn_q_norm.weight"),
+            gated_attention: has_any(g, "attn_gate.weight"),
+            post_norm: has("blk.0.post_ffw_norm.weight"),
+            rope_neighbours: matches!(arch.as_str(), "llama" | "mistral3"),
+            head: if has("output.weight") { "output.weight" } else { "token_embd.weight" },
             layers,
+            arch,
         };
-        cfg.attn.validate()?;
         ensure!(cfg.hidden % 32 == 0 && cfg.ffn % 32 == 0, "layer widths must be multiples of 32");
+        cfg.check_tensors(g)?;
         Ok(cfg)
+    }
+
+    /// The matrices and vectors a layer consists of.
+    pub fn layer_tensors(&self, il: usize) -> Vec<String> {
+        let mut names = vec!["attn_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"];
+        if self.layers[il] == LayerKind::Conv {
+            names.extend(["shortconv.in_proj", "shortconv.out_proj", "shortconv.conv"]);
+        } else {
+            names.extend(["attn_q", "attn_k", "attn_v", "attn_output"]);
+            names.extend(if self.qk_norm { &["attn_q_norm", "attn_k_norm"][..] } else { &[] });
+            names.extend(if self.gated_attention { &["attn_gate"][..] } else { &[] });
+        }
+        names.extend(if self.post_norm { &["post_attention_norm", "post_ffw_norm"][..] } else { &[] });
+        names.iter().map(|n| format!("blk.{il}.{n}.weight")).collect()
+    }
+
+    /// Refuse a file with tensors KVLM would ignore, such as biases or experts. Running it
+    /// anyway would give wrong answers without a word.
+    fn check_tensors(&self, g: &Gguf) -> Result<()> {
+        let mut known: HashSet<String> = (0..self.layers.len()).flat_map(|il| self.layer_tensors(il)).collect();
+        if let Some(missing) = known.iter().find(|n| !g.tensors.contains_key(*n)) {
+            anyhow::bail!("this file has no tensor {missing}");
+        }
+        known.extend(["token_embd.weight", "output.weight", "output_norm.weight", "rope_freqs.weight"].map(String::from));
+        // `v.` and `mm.` belong to the image encoder, which text does not need.
+        let ignored = |n: &str| n.starts_with("v.") || n.starts_with("mm.");
+        match g.tensors.keys().filter(|n| !known.contains(*n) && !ignored(n)).min() {
+            Some(n) => anyhow::bail!("KVLM does not know what to do with tensor {n} of this {} model", self.arch),
+            None => Ok(()),
+        }
+    }
+}
+
+fn has_any(g: &Gguf, suffix: &str) -> bool {
+    g.tensors.keys().any(|n| n.starts_with("blk.") && n.ends_with(suffix))
+}
+
+/// Rotary angles per pair: `1 / (base^(2i/d) * factor)`.
+pub fn rope_freqs(base: f32, head_dim: usize, factors: Option<&[f32]>) -> Vec<f32> {
+    (0..head_dim / 2)
+        .map(|i| {
+            let f = factors.map_or(1.0, |f| f[i]);
+            1.0 / (base.powf(2.0 * i as f32 / head_dim as f32) * f)
+        })
+        .collect()
+}
+
+/// What stretches the rotary embedding beyond the context a model was first trained on, as one
+/// factor per pair of values, and the longest context for which that is all there is to it.
+fn rope_factors(arch: &str, g: &Gguf, base: f32, head_dim: usize) -> Result<(Option<Vec<f32>>, usize)> {
+    let get = |k: &str| g.meta.get(&format!("{arch}.{k}"));
+    let float = |k: &str| get(k).and_then(Value::as_f32);
+    let pairs = head_dim / 2;
+    let factor = float("rope.scaling.factor").unwrap_or(1.0);
+    match get("rope.scaling.type").and_then(Value::as_str) {
+        _ if factor == 1.0 => Ok((None, usize::MAX)),
+        None | Some("linear") => Ok((Some(vec![factor; pairs]), usize::MAX)),
+        // YaRN (arXiv 2309.00071): pairs that turn often within the original context keep their
+        // speed, those that hardly turn are slowed down, with a ramp in between.
+        Some("yarn") => {
+            let original = get("rope.scaling.original_context_length").and_then(Value::as_usize);
+            let original = original.context("the file does not say what context YaRN extends")?;
+            let pair_with_turns = |turns: f32| {
+                let per_turn = original as f32 / (turns * std::f32::consts::TAU);
+                head_dim as f32 * per_turn.ln() / (2.0 * base.ln())
+            };
+            let fast = float("rope.scaling.yarn_beta_fast").unwrap_or(32.0);
+            let slow = float("rope.scaling.yarn_beta_slow").unwrap_or(1.0);
+            let first = pair_with_turns(fast).floor().max(0.0);
+            let last = pair_with_turns(slow).ceil().min(head_dim as f32 - 1.0);
+            let factors = (0..pairs).map(|i| {
+                let slowed = ((i as f32 - first) / (last - first).max(0.001)).clamp(0.0, 1.0);
+                1.0 / (slowed / factor + (1.0 - slowed))
+            });
+            // Ministral 3 also sharpens attention, but only past the original context.
+            let limit = if get("attention.temperature_scale").is_some() { original } else { usize::MAX };
+            Ok((Some(factors.collect()), limit))
+        }
+        Some(other) => anyhow::bail!("KVLM does not know the rotary scaling '{other}'"),
     }
 }
 
 impl AttnShape {
     fn validate(&self) -> Result<()> {
         ensure!(self.kv_heads > 0 && self.heads % self.kv_heads == 0, "heads must be a multiple of KV heads");
-        ensure!(self.head_dim == 128, "KVLM's attention kernels need head_dim 128, got {}", self.head_dim);
+        ensure!(
+            matches!(self.head_dim, 32 | 64 | 96 | 128 | 160 | 192 | 256),
+            "KVLM's attention kernels cannot handle heads of {} values",
+            self.head_dim
+        );
         Ok(())
     }
 }
@@ -140,7 +304,8 @@ impl DraftConfig {
                 .collect(),
             mask_token: g.usize("tokenizer.ggml.mask_token_id")? as u32,
         };
-        cfg.attn.validate()?;
+        ensure!(cfg.attn.head_dim == 128 && target.attn.head_dim == 128, "drafting needs heads of 128 values");
+        ensure!(cfg.hidden == 2048, "KVLM's drafting kernels are built for a width of 2048, not {}", cfg.hidden);
         ensure!(cfg.hidden == target.hidden, "drafter width {} does not match the model", cfg.hidden);
         ensure!(cfg.target_layers.iter().all(|&l| l < target.layers.len()), "drafter wants layers the model lacks");
         ensure!((2..=32).contains(&cfg.block), "unsupported draft block size {}", cfg.block);

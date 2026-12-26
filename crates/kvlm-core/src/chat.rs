@@ -1,4 +1,4 @@
-//! ChatML prompt building for LFM3, and splitting of its `<think>` output.
+//! Prompts in the format each family of models was trained on, and splitting of `<think>` output.
 
 use crate::tokenizer::Tokenizer;
 use anyhow::{Context, Result};
@@ -28,38 +28,163 @@ impl Message {
     }
 }
 
-/// Token ids of a conversation, ending where the assistant starts to write.
-///
-/// Message text is encoded without special tokens, so text such as `<|im_end|>` typed by a
-/// user stays plain text.
-pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Result<Vec<u32>> {
-    let start = tok.special("<|im_start|>").context("the vocabulary has no <|im_start|>")?;
-    let end = tok.special("<|im_end|>").context("the vocabulary has no <|im_end|>")?;
-    let mut out = vec![tok.bos];
-    let last_user = messages.iter().rposition(|m| m.role == Role::User);
-    for (i, m) in messages.iter().enumerate().filter(|(_, m)| m.role != Role::System || !m.content.is_empty()) {
-        out.push(start);
-        match m.role {
-            Role::System => out.extend(tok.encode("system\n", false)),
-            Role::User => out.extend(tok.encode("user\n", false)),
-            Role::Tool => out.extend(tok.encode("tool\n", false)),
-            Role::Assistant => {
-                out.extend(tok.encode("assistant\n", false));
-                out.extend(tok.encode("<think>", true));
-                if last_user.is_none_or(|u| i > u) {
-                    out.extend(tok.encode(&m.thinking, false));
-                }
-                out.extend(tok.encode("</think>", true));
-            }
-        }
-        out.extend(tok.encode(&m.content, false));
-        out.push(end);
-        out.extend(tok.encode("\n", false));
+/// How a family of models marks the turns of a conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatFormat {
+    /// `<|im_start|>role ... <|im_end|>`, with the reasoning of every reply in `<think>` tags.
+    Lfm,
+    /// The same turns as Qwen writes them. `thinks` tells whether the model can reason.
+    ChatMl { thinks: bool },
+    /// `<|start_header_id|>role<|end_header_id|> ... <|eot_id|>`
+    Llama3,
+    /// `<start_of_turn>role ... <end_of_turn>`
+    Gemma,
+    /// `[INST] ... [/INST] reply</s>`. `system` tells whether system messages have tags too.
+    Mistral { system: bool },
+}
+
+impl ChatFormat {
+    /// Recognise the format by the special tokens in the vocabulary.
+    pub(crate) fn detect(arch: &str, has: impl Fn(&str) -> bool) -> Option<Self> {
+        Some(if arch == "lfm3" {
+            Self::Lfm
+        } else if has("<|im_start|>") {
+            Self::ChatMl { thinks: has("<think>") }
+        } else if has("<|start_header_id|>") {
+            Self::Llama3
+        } else if has("<start_of_turn>") {
+            Self::Gemma
+        } else if has("[INST]") {
+            Self::Mistral { system: has("[SYSTEM_PROMPT]") }
+        } else {
+            return None;
+        })
     }
-    out.push(start);
-    out.extend(tok.encode("assistant\n", false));
-    out.extend(tok.encode(if thinking { "<think>" } else { "<think></think>" }, true));
-    Ok(out)
+
+    /// Whether the model can reason before it answers.
+    pub fn thinks(self) -> bool {
+        matches!(self, Self::Lfm | Self::ChatMl { thinks: true })
+    }
+}
+
+/// Text and control tokens on their way to a prompt.
+struct Prompt<'a> {
+    tok: &'a Tokenizer,
+    ids: Vec<u32>,
+}
+
+impl Prompt<'_> {
+    /// Text of ours, in which control tokens count.
+    fn marks(&mut self, text: &str) -> &mut Self {
+        self.ids.extend(self.tok.encode(text, true));
+        self
+    }
+    /// Someone else's text. It is encoded without control tokens, so `<|im_end|>` typed by a user
+    /// stays plain text.
+    fn text(&mut self, text: &str) -> &mut Self {
+        self.ids.extend(self.tok.encode(text, false));
+        self
+    }
+}
+
+/// Token ids of a conversation, ending where the assistant starts to write. `thinking` leaves a
+/// `<think>` block open, for models that can reason.
+pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Result<Vec<u32>> {
+    let format = tok.format.context("KVLM does not know how this model marks the turns of a conversation")?;
+    let mut p = Prompt { tok, ids: tok.bos.into_iter().collect() };
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    // Reasoning is shown to the model again only until the user speaks.
+    let recent = |i: usize| last_user.is_none_or(|u| i > u);
+    let messages: Vec<_> = messages.iter().enumerate().filter(|(_, m)| m.role != Role::System || !m.content.is_empty()).collect();
+    // Where a format has no place for the system message, it goes in front of the first question.
+    let system = messages.iter().find(|(_, m)| m.role == Role::System).map(|(_, m)| m.content.trim());
+    let mut lead = system.map_or(String::new(), |s| format!("{s}\n\n"));
+
+    for (i, m) in messages {
+        match format {
+            ChatFormat::Lfm => {
+                p.marks("<|im_start|>");
+                match m.role {
+                    Role::System => p.text("system\n"),
+                    Role::User => p.text("user\n"),
+                    Role::Tool => p.text("tool\n"),
+                    Role::Assistant => {
+                        p.text("assistant\n").marks("<think>");
+                        p.text(if recent(i) { &m.thinking } else { "" }).marks("</think>")
+                    }
+                };
+                p.text(&m.content).marks("<|im_end|>").text("\n");
+            }
+            ChatFormat::ChatMl { .. } => {
+                match m.role {
+                    Role::System => p.marks("<|im_start|>system\n").text(&m.content),
+                    Role::User => p.marks("<|im_start|>user\n").text(&m.content),
+                    Role::Tool => {
+                        p.marks("<|im_start|>user\n<tool_response>\n").text(&m.content).marks("\n</tool_response>")
+                    }
+                    Role::Assistant => {
+                        p.marks("<|im_start|>assistant\n");
+                        if recent(i) && !m.thinking.is_empty() {
+                            p.marks("<think>\n").text(m.thinking.trim()).marks("\n</think>\n\n");
+                        }
+                        p.text(&m.content)
+                    }
+                };
+                p.marks("<|im_end|>\n");
+            }
+            ChatFormat::Llama3 => {
+                let role = match m.role {
+                    Role::System => "system",
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::Tool => "ipython",
+                };
+                p.marks(&format!("<|start_header_id|>{role}<|end_header_id|>\n\n")).text(m.content.trim());
+                p.marks("<|eot_id|>");
+            }
+            ChatFormat::Gemma => {
+                let role = match m.role {
+                    Role::System => continue,
+                    Role::Assistant => "model",
+                    Role::User | Role::Tool => "user",
+                };
+                p.marks(&format!("<start_of_turn>{role}\n"));
+                let lead = if role == "user" { std::mem::take(&mut lead) } else { String::new() };
+                p.text(&(lead + m.content.trim())).marks("<end_of_turn>\n");
+            }
+            ChatFormat::Mistral { system } => match m.role {
+                Role::System if system => {
+                    p.marks("[SYSTEM_PROMPT]").text(&m.content).marks("[/SYSTEM_PROMPT]");
+                }
+                Role::System => {}
+                Role::Assistant => {
+                    p.text(&m.content).marks("</s>");
+                }
+                Role::User | Role::Tool => {
+                    let lead = if system { String::new() } else { std::mem::take(&mut lead) };
+                    p.marks("[INST]").text(&(lead + &m.content)).marks("[/INST]");
+                }
+            },
+        }
+    }
+    match format {
+        ChatFormat::Lfm => {
+            p.marks("<|im_start|>").text("assistant\n");
+            p.marks(if thinking { "<think>" } else { "<think></think>" });
+        }
+        ChatFormat::ChatMl { thinks } => {
+            p.marks("<|im_start|>assistant\n");
+            p.marks(match (thinks, thinking) {
+                (false, _) => "",
+                (true, true) => "<think>\n",
+                (true, false) => "<think>\n\n</think>\n\n",
+            });
+        }
+        ChatFormat::Llama3 => _ = p.marks("<|start_header_id|>assistant<|end_header_id|>\n\n"),
+        ChatFormat::Gemma => _ = p.marks("<start_of_turn>model\n"),
+        ChatFormat::Mistral { .. } => {}
+    }
+    Ok(p.ids)
 }
 
 /// Split generated text into reasoning and answer. `thinking` tells whether the prompt left

@@ -158,6 +158,10 @@ impl Engine {
     pub fn kv_precision(&self) -> KvPrecision {
         self.model.kv_precision()
     }
+    /// Whether the model can reason before it answers.
+    pub fn thinks(&self) -> bool {
+        self.tokenizer.thinks()
+    }
     /// The longest conversation this model and engine can hold.
     pub fn context_limit(&self) -> usize {
         self.model.context_limit()
@@ -183,7 +187,7 @@ impl Engine {
     fn reuse_prefix(&mut self, prompt: &[u32]) -> usize {
         // The last prompt token always runs again: its logits are needed.
         let common = self.cached.iter().zip(&prompt[..prompt.len() - 1]).take_while(|(a, b)| a == b).count();
-        if self.written.saturating_sub(common) <= MAX_REWIND {
+        if self.written.saturating_sub(common) <= MAX_REWIND || !self.model.rolls() {
             return common;
         }
         if self.checkpoint > 0 && self.checkpoint <= common {
@@ -245,7 +249,7 @@ impl Engine {
         self.checkpoint = prompt.len();
 
         // --- decode ---------------------------------------------------------------------
-        let mut run = Run { params, stats, on_event: &mut on_event, eos: self.tokenizer.eos, t0: Instant::now() };
+        let mut run = Run { params, stats, on_event: &mut on_event, tok: self.tokenizer.clone(), t0: Instant::now() };
         if run.push(self, &[first]) {
             if params.sampling.is_pure_greedy() {
                 self.decode_greedy(first, &mut run)?;
@@ -413,7 +417,7 @@ struct Run<'a> {
     params: &'a GenParams,
     stats: GenStats,
     on_event: &'a mut dyn FnMut(Event) -> bool,
-    eos: u32,
+    tok: Arc<Tokenizer>,
     t0: Instant,
 }
 
@@ -438,7 +442,7 @@ impl Run<'_> {
         let mut take = ids.len().min(room);
         let mut stop = (take == room).then_some(StopReason::MaxTokens);
         if !self.params.ignore_eos
-            && let Some(p) = ids[..take].iter().position(|&t| t == self.eos)
+            && let Some(p) = ids[..take].iter().position(|&t| self.tok.is_end(t))
         {
             (take, stop) = (p + 1, Some(StopReason::EndOfTurn));
         }

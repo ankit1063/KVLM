@@ -13,10 +13,18 @@ use std::{collections::HashMap, fs::File, path::Path};
 pub enum DType {
     F32,
     F16,
+    BF16,
     /// 32 weights per block: `f16` scale, then 16 bytes of nibbles.
     Q4_0,
+    /// 32 weights per block: `f16` scale, 4 bytes of high bits, 16 bytes of nibbles.
+    Q5_0,
     /// 32 weights per block: `f16` scale, then 32 signed bytes.
     Q8_0,
+    /// 256 weights per block: `f16` scale and `f16` minimum, a 6-bit factor of each for every
+    /// 32 weights in 12 bytes, then 128 bytes of nibbles.
+    Q4K,
+    /// The same with 32 bytes of high bits before the nibbles.
+    Q5K,
     /// 256 weights per block: 128 B low nibbles, 64 B high bits, 16 `i8` scales, `f16` scale.
     Q6K,
 }
@@ -27,9 +35,15 @@ impl DType {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
+            6 => Self::Q5_0,
             8 => Self::Q8_0,
+            12 => Self::Q4K,
+            13 => Self::Q5K,
             14 => Self::Q6K,
-            _ => bail!("unsupported GGUF tensor type {id} (KVLM reads F32, F16, Q4_0, Q8_0 and Q6_K)"),
+            30 => Self::BF16,
+            _ => bail!(
+                "unsupported GGUF tensor type {id} (KVLM reads F32, F16, BF16, Q4_0, Q4_K, Q5_0, Q5_K, Q6_K and Q8_0)"
+            ),
         })
     }
 
@@ -37,9 +51,12 @@ impl DType {
     pub fn block(self) -> (usize, usize) {
         match self {
             Self::F32 => (1, 4),
-            Self::F16 => (1, 2),
+            Self::F16 | Self::BF16 => (1, 2),
             Self::Q4_0 => (32, 18),
+            Self::Q5_0 => (32, 22),
             Self::Q8_0 => (32, 34),
+            Self::Q4K => (256, 144),
+            Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
         }
     }
@@ -231,7 +248,7 @@ impl Gguf {
     }
 }
 
-fn read_f16(b: &[u8]) -> f32 {
+pub fn read_f16(b: &[u8]) -> f32 {
     f16::from_le_bytes([b[0], b[1]]).to_f32()
 }
 
@@ -246,6 +263,27 @@ pub fn dequantize(dtype: DType, src: &[u8], dst: &mut [f32]) {
         DType::F16 => {
             for (d, s) in dst.iter_mut().zip(src.chunks_exact(2)) {
                 *d = read_f16(s);
+            }
+        }
+        DType::BF16 => {
+            for (d, s) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                *d = f32::from_bits((u16::from_le_bytes([s[0], s[1]]) as u32) << 16);
+            }
+        }
+        DType::Q5_0 => {
+            for (d, s) in dst.chunks_exact_mut(32).zip(src.chunks_exact(22)) {
+                let (codes, scale) = (q5_0_codes(s), read_f16(s));
+                d.iter_mut().zip(codes).for_each(|(d, c)| *d = (c as f32 - 16.0) * scale);
+            }
+        }
+        DType::Q4K | DType::Q5K => {
+            for (d, s) in dst.chunks_exact_mut(256).zip(src.chunks_exact(dtype.block().1)) {
+                let (codes, factors) = (qk_codes(dtype, s), qk_factors(s));
+                let (scale, min) = (read_f16(s), read_f16(&s[2..]));
+                for (j, d) in d.iter_mut().enumerate() {
+                    let [fs, fm] = factors[j / 32];
+                    *d = codes[j] as f32 * (scale * fs as f32) - min * fm as f32;
+                }
             }
         }
         DType::Q4_0 => {
@@ -274,6 +312,35 @@ pub fn dequantize(dtype: DType, src: &[u8], dst: &mut [f32]) {
             }
         }
     }
+}
+
+/// The 32 five-bit codes (0..=31) of one Q5_0 block.
+pub fn q5_0_codes(s: &[u8]) -> [u8; 32] {
+    let high = u32::from_le_bytes(s[2..6].try_into().unwrap());
+    std::array::from_fn(|i| {
+        let low = if i < 16 { s[6 + i] & 15 } else { s[6 + i - 16] >> 4 };
+        low | ((high >> i & 1) as u8) << 4
+    })
+}
+
+/// The 256 codes of one Q4_K (0..=15) or Q5_K (0..=31) block, in weight order.
+pub fn qk_codes(dtype: DType, s: &[u8]) -> [u8; 256] {
+    let (high, low) = if dtype == DType::Q5K { (&s[16..48], &s[48..]) } else { (&s[..0], &s[16..]) };
+    std::array::from_fn(|i| {
+        // 32 bytes hold 64 weights: first all the lower halves, then all the upper ones.
+        let (run, j, upper) = (i / 64, i % 32, i % 64 / 32);
+        let low = low[run * 32 + j] >> (4 * upper) & 15;
+        low | high.get(j).map_or(0, |h| (h >> (2 * run + upper) & 1) << 4)
+    })
+}
+
+/// The factors of scale and minimum (0..=63) for each 32 weights of a Q4_K or Q5_K block.
+pub fn qk_factors(s: &[u8]) -> [[u8; 2]; 8] {
+    let p = &s[4..16];
+    std::array::from_fn(|i| match i {
+        0..4 => [p[i] & 63, p[i + 4] & 63],
+        _ => [p[i + 4] & 15 | p[i - 4] >> 6 << 4, p[i + 4] >> 4 | p[i] >> 6 << 4],
+    })
 }
 
 /// The 256 six-bit codes (0..=63) of one Q6_K block, in weight order.

@@ -1,5 +1,5 @@
 //! Developer tool: compare the GPU's logits with the CPU reference, then profile the kernels.
-//! `cargo run --release --example gpucheck -- model.gguf [draft.gguf] [gpu index] [f16|q8|q4] [context length]`
+//! `cargo run --release --example gpucheck -- model.gguf [draft.gguf|-] [gpu index] [f16|q8|q4] [context length]`
 use kvlm_core::{config::ModelConfig, gguf::Gguf, gpu::*, reference, tokenizer::Tokenizer};
 
 fn main() -> anyhow::Result<()> {
@@ -16,13 +16,13 @@ fn main() -> anyhow::Result<()> {
     };
     let past: usize = a.get(4).map_or(0, |s| s.parse().unwrap());
     let g = Gguf::open(&a[0])?;
-    let d = a.get(1).map(Gguf::open).transpose()?;
+    let d = a.get(1).filter(|p| *p != "-").map(Gguf::open).transpose()?;
     let t = std::time::Instant::now();
     let mut m = GpuModel::load(gpu.clone(), &g, d.as_ref(), kv, |_| {})?;
     gpu.wait()?;
     println!("loaded in {:.1}s, {:?}", t.elapsed().as_secs_f32(), gpu.memory());
     let tok = Tokenizer::from_gguf(&g)?;
-    let ids = tok.encode("<|startoftext|>The capital of France is", true);
+    let ids: Vec<u32> = tok.bos.into_iter().chain(tok.encode("The capital of France is", false)).collect();
     let cfg = ModelConfig::from_gguf(&g)?;
     let want = reference::forward(&g, &cfg, &ids)?;
     let want = want.logits.row(ids.len() - 1);

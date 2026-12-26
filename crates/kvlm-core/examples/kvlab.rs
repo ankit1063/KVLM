@@ -7,7 +7,7 @@
 //! the last 128 tokens stay exact, as in "The 2KB Token" (arXiv 2612.40502). Codecs are fitted by
 //! `bench/kvlab.py`.
 use half::f16;
-use kvlm_core::{config::*, gguf::*, gpu::*, reference::rope_freqs, tokenizer::Tokenizer};
+use kvlm_core::{config::*, gguf::*, gpu::*, tokenizer::Tokenizer};
 use rayon::prelude::*;
 use std::io::Write;
 
@@ -31,7 +31,7 @@ impl Lab {
         let m = GpuModel::load(Gpu::new(None)?, &g, None, kv, |_| {})?;
         let c = &m.cfg;
         let full = (0..c.layers.len()).filter(|&i| c.layers[i] == LayerKind::Full).collect();
-        let freqs = rope_freqs(c.rope_base, 128, Some(&g.tensor_f32("rope_freqs.weight")?));
+        let freqs = c.rope.clone();
         let half = c.attn.kv_heads * 128;
         let mut lab = Self { m, full, half, freqs };
         lab.m.reserve(4096)?;

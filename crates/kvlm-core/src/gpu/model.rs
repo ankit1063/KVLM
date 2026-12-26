@@ -5,11 +5,10 @@
 //! which allows several decode steps to be queued without reading anything back.
 
 use super::shader::Kernel;
-use super::weights::{self, Matrix};
+use super::weights::{self, Matrix, Stack};
 use super::{Buf, Gpu, MemKind};
-use crate::config::{DraftConfig, LayerKind, ModelConfig};
+use crate::config::{Activation, DraftConfig, LayerKind, ModelConfig, rope_freqs};
 use crate::gguf::Gguf;
-use crate::reference::rope_freqs;
 use anyhow::{Result, ensure};
 use std::sync::Arc;
 
@@ -21,8 +20,6 @@ pub const OUT_RING: usize = 4096;
 pub const TOP_K: usize = 64;
 /// Tokens that share one weight unpack in batched products.
 const TILE: u32 = 16;
-/// Slots of the sliding-window cache: the window plus one full batch.
-const SLIDING_SLOTS: usize = 512;
 /// Slots of the convolution ring: one full batch plus the kernel's history.
 const CONV_SLOTS: usize = MAX_BATCH + 32;
 
@@ -59,13 +56,14 @@ impl KvPrecision {
             Self::Q4 => 4,
         }
     }
-    /// 32-bit words per head and position, for keys or values.
-    fn words(self) -> usize {
-        match self {
-            Self::F16 => 64,
-            Self::Q8 => 34,
-            Self::Q4 => 18,
-        }
+    /// The largest code.
+    fn levels(self) -> f32 {
+        if self == Self::Q4 { 7.0 } else { 127.0 }
+    }
+    /// 32-bit words per head and position, for keys or values. See kv.wgsl.
+    fn words(self, head_dim: usize) -> usize {
+        let scales = if self == Self::F16 { 0 } else { head_dim.div_ceil(64) };
+        head_dim * self.bits() as usize / 32 + scales
     }
 }
 
@@ -140,6 +138,8 @@ struct Scan {
     units: Option<[Stage; 3]>,
     heads: u32,
     kv_heads: u32,
+    /// Heads or positions that one workgroup of attention_tiles.wgsl takes.
+    per_group: u32,
     window: u32,
     slots: u32,
 }
@@ -151,8 +151,8 @@ impl Scan {
             && reach <= TILED_CONTEXT as u32
         {
             let seen = reach.min(self.window.saturating_add(MAX_BATCH as u32 + 16));
-            run(cache, [seen.div_ceil(8), self.kv_heads, 1]);
-            run(queries, [t, self.heads.div_ceil(8), 1]);
+            run(cache, [seen.div_ceil(self.per_group), self.kv_heads, 1]);
+            run(queries, [t, self.heads.div_ceil(self.per_group), 1]);
             run(scan, [t.div_ceil(ATTENTION_TILES * 16), self.heads, 1]);
             return run(&self.combine_whole, [t, self.heads, 1]);
         }
@@ -259,16 +259,16 @@ struct Scratch {
 struct LayerWeights {
     kind: LayerKind,
     /// Conv: in_proj. Attention: [q | k | v | gate].
-    input: Matrix,
-    output: Matrix,
-    gate_up: Matrix,
-    down: Matrix,
+    input: Stack,
+    output: Stack,
+    gate_up: Stack,
+    down: Stack,
     attn_norm: Buf,
-    post_attn: Buf,
+    post_attn: Option<Buf>,
     ffn_norm: Buf,
-    post_ffn: Buf,
-    /// Conv kernel as [tap][width], or the q and k norms.
-    extra: Buf,
+    post_ffn: Option<Buf>,
+    /// Conv kernel as [tap][width], or the q and k norms if the model has any.
+    extra: Option<Buf>,
 }
 
 struct DraftLayer {
@@ -335,6 +335,7 @@ pub struct GpuModel {
     pub gpu: Arc<Gpu>,
     pub cfg: ModelConfig,
     kv: KvPrecision,
+    embed: Matrix,
     head: Matrix,
     out_norm: Buf,
     layers: Vec<LayerWeights>,
@@ -381,13 +382,26 @@ impl GpuModel {
         mut progress: impl FnMut(f32),
     ) -> Result<Self> {
         let cfg = ModelConfig::from_gguf(g)?;
-        ensure!(cfg.hidden == 2048, "KVLM's kernels are built for a model width of 2048, got {}", cfg.hidden);
-        ensure!(cfg.conv_kernel <= 16 && cfg.sliding_window <= SLIDING_SLOTS - MAX_BATCH, "unsupported layer shape");
+        ensure!(
+            cfg.conv_kernel <= 16 && (cfg.conv_kernel == 0 || cfg.hidden == 2048),
+            "KVLM's convolution kernel is built for a width of 2048 and up to 16 taps"
+        );
         let w = MemKind::Weights;
         let one = |n: String| weights::floats(&gpu, w, g, &[n]);
         let total = (cfg.layers.len() + 1 + if draft.is_some() { 6 } else { 0 }) as f32;
 
-        let head = weights::q6(&gpu, w, g, "token_embd.weight")?;
+        let embed = weights::stack(&gpu, w, g, &["token_embd.weight".into()])?.single()?;
+        let head = match cfg.head {
+            "token_embd.weight" => embed.clone(),
+            own => weights::stack(&gpu, w, g, &[own.into()])?.single()?,
+        };
+        // Row `r` of a head's queries or keys, counted so that values `i` and `i + d / 2` belong
+        // together in the rotary embedding.
+        let d = cfg.attn.head_dim;
+        let paired = |tensor: usize, r: usize| match (tensor, cfg.rope_neighbours) {
+            (0 | 1, true) => r - r % d + if r % d < d / 2 { r % d * 2 } else { (r % d - d / 2) * 2 + 1 },
+            _ => r,
+        };
         progress(1.0 / total);
         let mut layers = Vec::new();
         for (il, &kind) in cfg.layers.iter().enumerate() {
@@ -398,27 +412,30 @@ impl GpuModel {
                 let k = cfg.conv_kernel;
                 let t: Vec<f32> = (0..src.len()).map(|i| src[(i % cfg.hidden) * k + i / cfg.hidden]).collect();
                 (
-                    weights::q4_stack(&gpu, w, g, &[n("shortconv.in_proj")])?,
-                    weights::q4_stack(&gpu, w, g, &[n("shortconv.out_proj")])?,
-                    gpu.upload(w, "conv kernel", bytemuck::cast_slice(&t)),
+                    weights::stack(&gpu, w, g, &[n("shortconv.in_proj")])?,
+                    weights::stack(&gpu, w, g, &[n("shortconv.out_proj")])?,
+                    Some(gpu.upload(w, "conv kernel", bytemuck::cast_slice(&t))),
                 )
             } else {
+                let mut input = vec![n("attn_q"), n("attn_k"), n("attn_v")];
+                input.extend(cfg.gated_attention.then(|| n("attn_gate")));
+                let norms = [n("attn_q_norm"), n("attn_k_norm")];
                 (
-                    weights::q4_stack(&gpu, w, g, &[n("attn_q"), n("attn_k"), n("attn_v"), n("attn_gate")])?,
-                    weights::q4_stack(&gpu, w, g, &[n("attn_output")])?,
-                    weights::floats(&gpu, w, g, &[n("attn_q_norm"), n("attn_k_norm")])?,
+                    weights::stack_ordered(&gpu, w, g, &input, paired)?,
+                    weights::stack(&gpu, w, g, &[n("attn_output")])?,
+                    cfg.qk_norm.then(|| weights::floats(&gpu, w, g, &norms)).transpose()?,
                 )
             };
             layers.push(LayerWeights {
                 kind,
                 input,
                 output,
-                gate_up: weights::q4_stack(&gpu, w, g, &[n("ffn_gate"), n("ffn_up")])?,
-                down: weights::q4_stack(&gpu, w, g, &[n("ffn_down")])?,
+                gate_up: weights::stack(&gpu, w, g, &[n("ffn_gate"), n("ffn_up")])?,
+                down: weights::stack(&gpu, w, g, &[n("ffn_down")])?,
                 attn_norm: one(n("attn_norm"))?,
-                post_attn: one(n("post_attention_norm"))?,
+                post_attn: cfg.post_norm.then(|| one(n("post_attention_norm"))).transpose()?,
                 ffn_norm: one(n("ffn_norm"))?,
-                post_ffn: one(n("post_ffw_norm"))?,
+                post_ffn: cfg.post_norm.then(|| one(n("post_ffw_norm"))).transpose()?,
                 extra,
             });
             progress((il + 2) as f32 / total);
@@ -431,8 +448,10 @@ impl GpuModel {
         progress(1.0);
 
         let (b, h) = (MAX_BATCH as u64, cfg.hidden as u64);
-        let y_width = (cfg.ffn * 2).max(cfg.hidden * 3) as u64;
-        let x_blocks = (cfg.ffn / 32).next_multiple_of(64) as u64;
+        let widest = layers.iter().flat_map(|l: &LayerWeights| [&l.input, &l.output, &l.gate_up, &l.down]);
+        let y_width = widest.map(|s| s.rows).max().unwrap_or(0).max(cfg.hidden as u32 * 3) as u64;
+        let q_width = (cfg.attn.heads * d) as u64;
+        let x_blocks = cfg.ffn.max(cfg.hidden).max(q_width as usize).div_ceil(32).next_multiple_of(64) as u64;
         let most_blocks = x_blocks.max(draft.as_ref().map_or(0, |d| d.fc.blocks as u64));
         let rows = draft.as_ref().map_or(1, |d| d.cfg.block) as u64;
         // Batched products round the row count up to a whole tile.
@@ -441,9 +460,8 @@ impl GpuModel {
         let most_heads = cfg.attn.heads.max(draft.as_ref().map_or(0, |d| d.cfg.attn.heads)) as u64;
         let sc = |label: &str, bytes: u64| gpu.storage(MemKind::Scratch, label, bytes);
         let mut rope = Vec::with_capacity(3 * 1280 * 128);
-        let factors = g.tensor_f32("rope_freqs.weight")?;
-        rope_table(&mut rope, &rope_freqs(cfg.rope_base, cfg.attn.head_dim, Some(&factors)));
-        rope_table(&mut rope, &rope_freqs(cfg.rope_base_sliding, cfg.attn.head_dim, None));
+        rope_table(&mut rope, &cfg.rope);
+        rope_table(&mut rope, &cfg.rope_sliding);
         rope_table(&mut rope, &rope_freqs(draft.as_ref().map_or(1e6, |d| d.cfg.rope_base), 128, None));
         let s = Scratch {
             state: sc("state", 32 + 512 * 4),
@@ -452,7 +470,7 @@ impl GpuModel {
             xq: sc("activations", b * x_blocks * 32),
             xs: sc("activation scales", b * x_blocks * 4),
             tiles: sc("activation tiles", if gpu.matrix_units { b * most_blocks * 64 } else { 0 }),
-            q: sc("queries", b * h * 4),
+            q: sc("queries", b * q_width.max(h) * 4),
             logits: sc("logits", rows * vocab * 4),
             best: sc("group maxima", rows * vocab / 32 * 8),
             seen: sc("penalty mask", vocab / 8),
@@ -464,8 +482,8 @@ impl GpuModel {
             plan: sc("drafter plan", MAX_DRAFT_STEPS as u64 * 12),
             sizes: sc("drafter sizes", MAX_DRAFT_STEPS as u64 * 12),
             cand: sc("candidates", rows * TOP_K as u64 * 8),
-            parts: sc("attention parts", (MAX_PARTS * TILE * 66 * 16) as u64 * most_heads),
-            query_tiles: sc("query tiles", if gpu.matrix_units { b * h * 2 } else { 0 }),
+            parts: sc("attention parts", (MAX_PARTS * TILE * 72 * 16) as u64 * most_heads),
+            query_tiles: sc("query tiles", if gpu.matrix_units { b * q_width * 2 } else { 0 }),
             key_tiles: sc("key tiles", 0),
             value_tiles: sc("value tiles", 0),
             rope: gpu.upload(MemKind::Scratch, "rotary table", bytemuck::cast_slice(&rope)),
@@ -475,6 +493,7 @@ impl GpuModel {
             gpu,
             cfg,
             kv,
+            embed,
             head,
             layers,
             draft,
@@ -525,7 +544,8 @@ impl GpuModel {
         // Room for a rejected draft past the last committed token.
         let slots = cap + 64;
         let gpu = self.gpu.clone();
-        let words = self.kv.words();
+        let d = self.cfg.attn.head_dim;
+        let words = self.kv.words(d);
         let make = |kv_heads: usize, slots: usize| Cache {
             k: gpu.storage(MemKind::KvCache, "keys", (slots * kv_heads * words * 4) as u64),
             v: gpu.storage(MemKind::KvCache, "values", (slots * kv_heads * words * 4) as u64),
@@ -541,11 +561,13 @@ impl GpuModel {
             new
         };
         let kvh = self.cfg.attn.kv_heads;
+        // The window plus one full batch.
+        let sliding_slots = self.cfg.sliding_window + MAX_BATCH;
         if self.caches.is_empty() {
             for l in &self.layers {
                 self.caches.push(match l.kind {
                     LayerKind::Full => Ok(grow(None, kvh)),
-                    LayerKind::Sliding => Ok(make(kvh, SLIDING_SLOTS)),
+                    LayerKind::Sliding => Ok(make(kvh, sliding_slots)),
                     LayerKind::Conv => Err(gpu.storage(
                         MemKind::ConvState,
                         "conv ring",
@@ -568,8 +590,8 @@ impl GpuModel {
         gpu.queue.submit([enc.finish()]);
         if gpu.matrix_units {
             // Whole rounds of the scan read past the last position.
-            let tiled = cap.max(SLIDING_SLOTS).min(TILED_CONTEXT) + 16 * (ATTENTION_PARTS as usize + 1);
-            let bytes = (tiled * kvh * 128 * 2) as u64;
+            let tiled = cap.max(sliding_slots).min(TILED_CONTEXT) + 16 * (ATTENTION_PARTS as usize + 1);
+            let bytes = (tiled * kvh * d * 2) as u64;
             self.s.key_tiles = gpu.storage(MemKind::Scratch, "key tiles", bytes);
             self.s.value_tiles = gpu.storage(MemKind::Scratch, "value tiles", bytes);
         }
@@ -598,7 +620,15 @@ impl GpuModel {
         Stage { pipeline, bind }
     }
 
-    /// A matrix product. `groups` selects a range of row groups; `head` adds best-logit tracking.
+    /// The products with all parts of a stack: one op for each, writing next to each other.
+    fn products(&self, label: &'static str, s: &Stack, x: (&Buf, &Buf), x_stride: u32) -> Vec<Op> {
+        let op = |(m, start): &(Matrix, u32)| {
+            self.product(label, m, 0..m.groups, x, x_stride, (&self.s.y, s.rows, *start), None)
+        };
+        s.parts.iter().map(op).collect()
+    }
+
+    /// The product with some row groups of one matrix, whose rows are written without gaps.
     #[allow(clippy::too_many_arguments)]
     fn matmul(
         &self,
@@ -611,17 +641,33 @@ impl GpuModel {
         head: Option<&Buf>,
     ) -> Op {
         let n = groups.len() as u32;
-        let params = [m.blocks, 0, x_stride, n * 32, groups.start, 0, 0, 0];
-        let mut bufs = vec![(1, &m.codes), (2, &m.scales), (3, x.0), (4, x.1), (5, y)];
-        if let Some(h) = &m.high {
-            bufs.push((6, h));
-        }
+        self.product(label, m, groups, x, x_stride, (y, n * 32, 0), head)
+    }
+
+    /// A matrix product. `groups` selects a range of row groups, `y` is the output with the
+    /// width and the place of a row, and `head` adds best-logit tracking.
+    #[allow(clippy::too_many_arguments)]
+    fn product(
+        &self,
+        label: &'static str,
+        m: &Matrix,
+        groups: std::ops::Range<u32>,
+        x: (&Buf, &Buf),
+        x_stride: u32,
+        (y, y_stride, y_offset): (&Buf, u32, u32),
+        head: Option<&Buf>,
+    ) -> Op {
+        let n = groups.len() as u32;
+        let params = [m.blocks, y_offset, x_stride, y_stride, groups.start, 0, 0, 0];
+        let layout = [("BITS", m.layout.bits), ("MINS", m.layout.mins as u32)];
+        let weights = m.buffers();
+        let mut bufs = [&weights[..], &[(3, x.0), (4, x.1), (5, y)]].concat();
         if let Some(seen) = head {
             bufs.extend([(7, &self.s.state), (8, seen), (9, &self.s.best)]);
         }
         let make = |max_batch, tile, shared, parts| {
-            let defs =
-                [("TT", tile), ("GROUPS", shared), ("PARTS", parts), ("BITS", m.bits), ("HEAD", head.is_some() as u32)];
+            let shape = [("TT", tile), ("GROUPS", shared), ("PARTS", parts), ("HEAD", head.is_some() as u32)];
+            let defs = [&shape[..], &layout].concat();
             Shape { max_batch, tile, shared, stage: self.stage(Kernel::MatMul, &defs, &params, &bufs), before: None }
         };
         // Matrices with few rows need their columns split further to fill the GPU.
@@ -629,11 +675,12 @@ impl GpuModel {
         // The first two shapes share `parts`, because it fixes the summation order and with it
         // the exact bits of the result: speculative and plain decoding must agree.
         let mut shapes = vec![make(1, 1, 1, parts), make(TILE, TILE, if n >= 256 { 4 } else { 2 }, parts)];
-        if self.gpu.matrix_units && m.bits == 4 && head.is_none() {
+        if self.gpu.matrix_units && head.is_none() {
             shapes.extend([(64, 4), (u32::MAX, 8)].map(|(max_batch, tiles)| {
                 let blocks = ("BLOCKS", m.blocks);
                 let before = [(1, x.0), (2, x.1), (3, &self.s.tiles)];
-                let bufs = [(1, &m.codes), (2, &m.scales), (3, &self.s.tiles), (5, y)];
+                let bufs = [&weights[..], &[(3, &self.s.tiles), (5, y)]].concat();
+                let defs = [&[("TILES", tiles), ("PARTS", 2), blocks][..], &layout].concat();
                 Shape {
                     max_batch,
                     tile: tiles * 16,
@@ -642,7 +689,7 @@ impl GpuModel {
                         self.stage(Kernel::Tiles, &[blocks], &[x_stride, 0, 0, 0], &before),
                         m.blocks.div_ceil(64),
                     )),
-                    stage: self.stage(Kernel::MatMulUnits, &[("TILES", tiles), ("PARTS", 2), blocks], &params, &bufs),
+                    stage: self.stage(Kernel::MatMulUnits, &defs, &params, &bufs),
                 }
             }));
         } else {
@@ -659,6 +706,7 @@ impl GpuModel {
             ("POST", post.is_some() as u32),
             ("OUTF", xf.is_some() as u32),
             ("LAST", 0),
+            ("CHUNKS", self.cfg.hidden.div_ceil(2048) as u32),
             ("EPS_F", eps.to_bits()),
         ];
         let mut bufs = vec![(1, h), (2, &s.xq), (3, &s.xs), (4, pre)];
@@ -667,7 +715,7 @@ impl GpuModel {
         }
         bufs.extend(post.map(|b| (6, b)));
         bufs.extend(xf.map(|b| (7, b)));
-        let params = [self.cfg.hidden as u32, y.map_or(0, |y| y.0), self.cfg.hidden as u32 / 32, 0];
+        let params = [self.cfg.hidden as u32, y.map_or(0, |y| y.0), self.x_stride(), 0];
         Op {
             label: "norm",
             dims: Dims::TokensBy(1),
@@ -676,7 +724,13 @@ impl GpuModel {
         }
     }
 
-    fn swiglu(&self, ffn: usize) -> Op {
+    /// Blocks per token in the normalised input of a layer: whole chunks of norm.wgsl.
+    fn x_stride(&self) -> u32 {
+        (self.cfg.hidden as u32 / 32).next_multiple_of(64)
+    }
+
+    /// `rows` and `up` say how wide `y` is and where the second operand starts.
+    fn swiglu(&self, ffn: usize, curve: Activation, rows: u32, up: u32) -> Op {
         let s = &self.s;
         let stride = (ffn as u32 / 32).next_multiple_of(64);
         Op {
@@ -685,34 +739,55 @@ impl GpuModel {
             scan: None,
             shapes: single(self.stage(
                 Kernel::SwiGlu,
-                &[],
-                &[ffn as u32, 2 * ffn as u32, stride, 0],
+                &[("GELU", (curve == Activation::Gelu) as u32)],
+                &[ffn as u32, rows, stride, up],
                 &[(1, &s.y), (2, &s.xq), (3, &s.xs)],
             )),
         }
     }
 
     /// Norms, rotary embedding and cache write. `heads == 0` handles keys and values only.
+    /// `y` holds rows of the given width, with keys and values at these places.
     #[allow(clippy::too_many_arguments)]
-    fn heads(&self, c: &Cache, norms: &Buf, heads: u32, kv_heads: u32, y_stride: u32, rope: u32, eps: f32) -> Op {
+    fn heads(
+        &self,
+        c: &Cache,
+        norms: Option<&Buf>,
+        heads: u32,
+        kv_heads: u32,
+        (y_stride, k, v): (u32, u32, u32),
+        rope: u32,
+        eps: f32,
+    ) -> Op {
         let s = &self.s;
-        let levels = if self.kv == KvPrecision::Q4 { 7.0f32 } else { 127.0 };
+        let mut bufs = vec![(1, &s.y), (3, &s.rope), (4, &s.state), (5, &s.q), (6, &c.k), (7, &c.v)];
+        bufs.extend(norms.map(|n| (2, n)));
+        let defs = [("KV_LEVELS_F", self.kv.levels().to_bits()), ("NORM", norms.is_some() as u32), ("EPS_F", eps.to_bits())];
         Op {
             label: "rope+kv",
             dims: Dims::TokensBy(heads + kv_heads),
             scan: None,
             shapes: single(self.stage(
                 Kernel::Heads,
-                &[("KV_BITS", self.kv.bits()), ("KV_LEVELS_F", levels.to_bits()), ("EPS_F", eps.to_bits())],
-                &[y_stride, heads, kv_heads, c.slots as u32, heads * 128, rope, 0, 0],
-                &[(1, &s.y), (2, norms), (3, &s.rope), (4, &s.state), (5, &s.q), (6, &c.k), (7, &c.v)],
+                &[&self.kv_defs()[..], &defs].concat(),
+                &[y_stride, heads, kv_heads, c.slots as u32, k, v, rope, 0],
+                &bufs,
             )),
         }
+    }
+
+    /// What kv.wgsl has to know.
+    fn kv_defs(&self) -> [(&'static str, u32); 3] {
+        let d = self.cfg.attn.head_dim as u32;
+        [("KV_BITS", self.kv.bits()), ("HD", d), ("STAGES", d.trailing_zeros())]
     }
 
     fn attention(&self, c: &Cache, heads: u32, kv_heads: u32, window: u32, gate: Option<(u32, u32)>, block: u32) -> Op {
         let s = &self.s;
         let (y_stride, gate_offset) = gate.unwrap_or_default();
+        let kv = self.kv_defs();
+        let d = self.cfg.attn.head_dim as u32;
+        let scale = ("SCALE_F", ((1.0 / (d as f64).sqrt()) as f32).to_bits());
         let stage = |combine: bool, split: bool, tokens: u32| {
             let mut bufs = vec![(4, &s.state), (8, &s.parts)];
             if combine {
@@ -724,7 +799,10 @@ impl GpuModel {
             self.stage(
                 Kernel::Attention,
                 &[
-                    ("KV_BITS", self.kv.bits()),
+                    kv[0],
+                    kv[1],
+                    kv[2],
+                    scale,
                     ("GATE", gate.is_some() as u32),
                     ("CAUSAL", (block == 0) as u32),
                     ("BLOCK", block),
@@ -732,25 +810,24 @@ impl GpuModel {
                     ("SPLIT", split as u32),
                     ("TOKENS", tokens),
                 ],
-                &[heads, kv_heads, c.slots as u32, window, heads * 4, y_stride, gate_offset, 0],
+                &[heads, kv_heads, c.slots as u32, window, heads * d / 32, y_stride, gate_offset, 0],
                 &bufs,
             )
         };
         let units = (self.gpu.matrix_units && block == 0).then(|| {
             let params = [heads, kv_heads, c.slots as u32, window, 0, 0, 0, 0];
-            let kv = ("KV_BITS", self.kv.bits());
             let tiles = [(5, &s.query_tiles), (6, &s.key_tiles), (7, &s.value_tiles)];
             [
                 self.stage(
                     Kernel::AttentionTiles,
-                    &[kv, ("QUERIES", 0)],
+                    &[kv[0], kv[1], kv[2], ("QUERIES", 0)],
                     &params,
                     &[(2, &c.k), (3, &c.v), (4, &s.state), tiles[1], tiles[2]],
                 ),
-                self.stage(Kernel::AttentionTiles, &[kv, ("QUERIES", 1)], &params, &[(1, &s.q), tiles[0]]),
+                self.stage(Kernel::AttentionTiles, &[kv[0], kv[1], kv[2], ("QUERIES", 1)], &params, &[(1, &s.q), tiles[0]]),
                 self.stage(
                     Kernel::AttentionUnits,
-                    &[("TILES", ATTENTION_TILES), ("PARTS", ATTENTION_PARTS)],
+                    &[("TILES", ATTENTION_TILES), ("PARTS", ATTENTION_PARTS), kv[1], scale],
                     &params,
                     &[(4, &s.state), tiles[0], tiles[1], tiles[2], (8, &s.parts)],
                 ),
@@ -769,6 +846,7 @@ impl GpuModel {
                 units,
                 heads,
                 kv_heads,
+                per_group: 1024 / d,
                 window,
                 slots: c.slots as u32,
             }),
@@ -781,30 +859,36 @@ impl GpuModel {
         let (s, c) = (&self.s, &self.cfg);
         let hidden = c.hidden as u32;
         let x = (&s.xq, &s.xs);
-        let hb = hidden / 32;
+        let hb = self.x_stride();
         let all = |m: &Matrix| 0..m.groups;
         let ffn_blocks = |ffn: usize| (ffn as u32 / 32).next_multiple_of(64);
 
         // --- target -------------------------------------------------------------------
-        let high = self.head.high.as_ref().expect("the head is 6-bit");
         let embed = |draft: Option<u32>| Op {
             label: "embed",
-            dims: Dims::TokensBy(1),
+            dims: Dims::TokensBy(self.embed.blocks.div_ceil(64)),
             scan: None,
             shapes: single(self.stage(
                 Kernel::Embed,
-                &[("DRAFT", draft.is_some() as u32)],
-                &[self.head.blocks, draft.unwrap_or(0), 0, 0],
-                &[(1, &self.head.codes), (2, &self.head.scales), (3, high), (4, &s.state), (5, &s.h)],
+                &[
+                    ("DRAFT", draft.is_some() as u32),
+                    ("BITS", self.embed.layout.bits),
+                    ("MINS", self.embed.layout.mins as u32),
+                    ("EMBED_SCALE_F", c.embed_scale.to_bits()),
+                ],
+                &[self.embed.blocks, draft.unwrap_or(0), 0, 0],
+                &[&self.embed.buffers()[..], &[(4, &s.state), (5, &s.h)]].concat(),
             )),
         };
         g.target.push(embed(None));
         g.target.push(self.norm(None, &s.h, &self.layers[0].attn_norm, None, c.norm_eps));
         for (il, l) in self.layers.iter().enumerate() {
-            let y_stride = l.input.groups * 32;
-            g.target.push(self.matmul("in proj", &l.input, all(&l.input), x, hb, &s.y, None));
+            let y_stride = l.input.rows;
+            let mut out_stride = hb;
+            g.target.extend(self.products("in proj", &l.input, x, hb));
             match &self.caches[il] {
                 Err(ring) => {
+                    let kernel = l.extra.as_ref().expect("a convolution has a kernel");
                     g.target.push(Op {
                         label: "conv",
                         dims: Dims::TokensBy(1),
@@ -813,7 +897,7 @@ impl GpuModel {
                             Kernel::Conv,
                             &[("TAPS", c.conv_kernel as u32)],
                             &[hidden, y_stride, hb, CONV_SLOTS as u32],
-                            &[(1, &s.y), (2, &s.xq), (3, &s.xs), (4, ring), (5, &l.extra), (6, &s.state)],
+                            &[(1, &s.y), (2, &s.xq), (3, &s.xs), (4, ring), (5, kernel), (6, &s.state)],
                         )),
                     });
                     g.lasting = g.target.len();
@@ -822,20 +906,23 @@ impl GpuModel {
                     let (h, kvh) = (c.attn.heads as u32, c.attn.kv_heads as u32);
                     let full = l.kind == LayerKind::Full;
                     let window = if full { u32::MAX } else { c.sliding_window as u32 };
-                    g.target.push(self.heads(cache, &l.extra, h, kvh, y_stride, !full as u32, c.norm_eps));
+                    let at = (y_stride, l.input.starts[1], l.input.starts[2]);
+                    g.target.push(self.heads(cache, l.extra.as_ref(), h, kvh, at, !full as u32, c.norm_eps));
                     g.lasting = g.target.len();
-                    let gate = Some((y_stride, (h + 2 * kvh) * 128));
+                    let gate = l.input.starts.get(3).map(|&gate| (y_stride, gate));
+                    out_stride = h * c.attn.head_dim as u32 / 32;
                     g.target.push(self.attention(cache, h, kvh, window, gate, 0));
                 }
             }
-            g.target.push(self.matmul("out proj", &l.output, all(&l.output), x, hb, &s.y, None));
-            g.target.push(self.norm(Some((hidden, Some(&l.post_attn))), &s.h, &l.ffn_norm, None, c.norm_eps));
-            g.target.push(self.matmul("ffn up", &l.gate_up, all(&l.gate_up), x, hb, &s.y, None));
-            g.target.push(self.swiglu(c.ffn));
-            g.target.push(self.matmul("ffn down", &l.down, all(&l.down), x, ffn_blocks(c.ffn), &s.y, None));
+            g.target.extend(self.products("out proj", &l.output, x, out_stride));
+            let post = Some((l.output.rows, l.post_attn.as_ref()));
+            g.target.push(self.norm(post, &s.h, &l.ffn_norm, None, c.norm_eps));
+            g.target.extend(self.products("ffn up", &l.gate_up, x, hb));
+            g.target.push(self.swiglu(c.ffn, c.activation, l.gate_up.rows, l.gate_up.starts[1]));
+            g.target.extend(self.products("ffn down", &l.down, x, ffn_blocks(c.ffn)));
             // The last layer's update is fused with the output norm, which lives in the head lists.
             if let Some(next) = self.layers.get(il + 1) {
-                let post = Some((hidden, Some(&l.post_ffn)));
+                let post = Some((l.down.rows, l.post_ffn.as_ref()));
                 g.target.push(self.norm(post, &s.h, &next.attn_norm, None, c.norm_eps));
                 if let Some(d) = &self.draft
                     && let Some(slot) = d.cfg.target_layers.iter().position(|&t| t == il + 1)
@@ -864,12 +951,20 @@ impl GpuModel {
             scan: None,
             shapes: single(self.stage(
                 Kernel::Norm,
-                &[("ADD", 1), ("POST", 1), ("OUTF", 0), ("LAST", 1), ("EPS_F", c.norm_eps.to_bits())],
-                &[hidden, hidden, hb, rows],
                 &[
-                    (1, &s.h), (2, &s.xq), (3, &s.xs), (4, &self.out_norm),
-                    (5, &s.y), (6, &last.post_ffn), (8, &s.state),
+                    ("ADD", 1),
+                    ("POST", last.post_ffn.is_some() as u32),
+                    ("OUTF", 0),
+                    ("LAST", 1),
+                    ("CHUNKS", hidden.div_ceil(2048)),
+                    ("EPS_F", c.norm_eps.to_bits()),
                 ],
+                &[hidden, last.down.rows, hb, rows],
+                &[
+                    &[(1, &s.h), (2, &s.xq), (3, &s.xs), (4, &self.out_norm), (5, &s.y), (8, &s.state)][..],
+                    &last.post_ffn.iter().map(|b| (6, b)).collect::<Vec<_>>(),
+                ]
+                .concat(),
             )),
         };
         let head = |seen| self.matmul("head", &self.head, all(&self.head), x, hb, &s.logits, Some(seen));
@@ -890,7 +985,8 @@ impl GpuModel {
             scan: None,
             shapes: single(self.stage(
                 Kernel::TopK,
-                &[("TOPK", k)],
+                // Groups per lane: 256 lanes have to cover the vocabulary.
+                &[("TOPK", k), ("LANE", self.head.groups.div_ceil(256).max(16))],
                 &[self.head.groups, c.vocab as u32, 0, 0],
                 &[(1, &s.logits), (2, &s.best), (3, &s.cand)],
             )),
@@ -913,7 +1009,7 @@ impl GpuModel {
             for (l, cache) in d.layers.iter().zip(&self.draft_caches) {
                 let kv_groups = h * 4..(h + 2 * kvh) * 4;
                 g.inject.push(self.matmul("draft kv", &l.qkv, kv_groups, x, hb, &s.y, None));
-                g.inject.push(self.heads(cache, &l.qk_norm, 0, kvh, 2 * kvh * 128, 2, eps));
+                g.inject.push(self.heads(cache, Some(&l.qk_norm), 0, kvh, (2 * kvh * 128, 0, kvh * 128), 2, eps));
             }
 
             let copy = |search: u32, bufs: &[(u32, &Buf)]| {
@@ -954,14 +1050,15 @@ impl GpuModel {
                 g.draft.push(dynamic(&l.attn_conv));
                 g.draft.push(conv(0, &l.attn_base, None));
                 g.draft.push(self.matmul("draft qkv", &l.qkv, all(&l.qkv), x, hb, &s.y, None));
-                g.draft.push(self.heads(cache, &l.qk_norm, h, kvh, l.qkv.groups * 32, 2, eps));
+                let at = (l.qkv.groups * 32, h * 128, (h + kvh) * 128);
+                g.draft.push(self.heads(cache, Some(&l.qk_norm), h, kvh, at, 2, eps));
                 g.draft.push(self.attention(cache, h, kvh, u32::MAX, None, block));
                 g.draft.push(self.matmul("draft out", &l.output, all(&l.output), x, hb, &s.y, None));
                 g.draft.push(conv(1, &l.attn_base, Some(&l.ffn_norm)));
                 g.draft.push(dynamic(&l.ffn_conv));
                 g.draft.push(conv(0, &l.ffn_base, None));
                 g.draft.push(self.matmul("draft up", &l.gate_up, all(&l.gate_up), x, hb, &s.y, None));
-                g.draft.push(self.swiglu(d.cfg.ffn));
+                g.draft.push(self.swiglu(d.cfg.ffn, Activation::Silu, l.gate_up.groups * 32, d.cfg.ffn as u32));
                 g.draft.push(self.matmul("draft down", &l.down, all(&l.down), x, ffn_blocks(d.cfg.ffn), &s.y, None));
                 let next = d.layers.get(il + 1).map_or(&d.out_norm, |n| &n.attn_norm);
                 g.draft.push(conv(1, &l.ffn_base, Some(next)));
@@ -1093,7 +1190,7 @@ impl GpuModel {
     }
 
     /// Research hook: run the target on `n` tokens up to the scan of attention layer `il` and
-    /// return that layer's rotated queries, `[token][head][128]`.
+    /// return that layer's rotated queries, `[token][head][head_dim]`.
     #[doc(hidden)]
     pub fn queries(&self, il: usize, n: usize) -> Result<Vec<f32>> {
         let nth = self.layers[..il].iter().filter(|l| l.kind != LayerKind::Conv).count();
@@ -1106,7 +1203,7 @@ impl GpuModel {
         }
         drop(pass);
         self.gpu.queue.submit([enc.finish()]);
-        let raw = self.read(self.s.q.raw(), 0, (n * self.cfg.attn.heads * 128 * 4) as u64)?;
+        let raw = self.read(self.s.q.raw(), 0, (n * self.cfg.attn.heads * self.cfg.attn.head_dim * 4) as u64)?;
         Ok(bytemuck::cast_slice(&raw).to_vec())
     }
 
@@ -1161,6 +1258,11 @@ impl GpuModel {
                 Ok(_) => vec![],
             })
             .collect()
+    }
+
+    /// Whether a rejected or edited text needs a checkpoint to go back far.
+    pub fn rolls(&self) -> bool {
+        self.layers.iter().any(|l| l.kind != LayerKind::Full)
     }
 
     /// Remember the rolling state, so a later turn can continue from this position.
@@ -1308,7 +1410,7 @@ impl DraftWeights {
             "this DFlash 2 drafter uses a layout KVLM does not know"
         );
         let w = MemKind::DraftWeights;
-        let stack = |names: &[String]| weights::q4_stack(gpu, w, g, names);
+        let stack = |names: &[String]| weights::stack(gpu, w, g, names)?.single();
         let one = |n: String| weights::floats(gpu, w, g, &[n]);
         let layers = (0..cfg.layers)
             .map(|il| {

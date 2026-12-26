@@ -202,7 +202,7 @@ impl Server {
         let stats = e.generate(&prompt, &ask.params, |ev| {
             let Event::Tokens { ids, .. } = ev else { return true };
             let mut new = Piece::default();
-            for &t in ids.iter().filter(|&&t| t != tok.eos) {
+            for &t in ids.iter().filter(|&&t| !tok.is_end(t)) {
                 if !raw && !split.thinking && (Some(t) == open || Some(t) == close) {
                     // Asked not to reason, the model sometimes does so anyway, or writes its
                     // answer, a stray `</think>` and the answer again.
@@ -242,7 +242,7 @@ impl Prompt {
     fn tokens(&self, tok: &Tokenizer, thinking: bool) -> Result<Vec<u32>> {
         match self {
             Prompt::Chat(m) => build_prompt(tok, m, thinking),
-            Prompt::Raw(text) => Ok([vec![tok.bos], tok.encode(text, true)].concat()),
+            Prompt::Raw(text) => Ok(tok.bos.into_iter().chain(tok.encode(text, true)).collect()),
         }
     }
 }

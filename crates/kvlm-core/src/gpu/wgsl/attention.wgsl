@@ -13,8 +13,8 @@ struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u3
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(4) var<storage, read_write> st: State;
-// For each stretch, token and head: 2 x 32 vec4 of weighted values, one set for either half of
-// the tiles, then two times (peak, total, 0, 0).
+// For each stretch, token and head: COPIES sums of the weighted values, one for each share of the
+// tiles, then (peak, total, 0, 0) of each. For heads of 128 values that is two sets of 32 vec4.
 @group(0) @binding(8) var<storage, read_write> parts: array<vec4<f32>>;
 //#if COMBINE
 @group(0) @binding(5) var<storage, read_write> xq: array<u32>;
@@ -57,16 +57,19 @@ fn origin(t: u32) -> u32 {
 //#endif
 }
 
-fn slot(part: u32, t: u32, head: u32) -> u32 { return ((part * 16u + t) * p.heads + head) * 66u; }
+// The 64 lanes of a scan each sum four of the values over one share of every tile.
+const COPIES: u32 = 64u / QUADS;
+
+fn slot(part: u32, t: u32, head: u32) -> u32 { return ((part * 16u + t) * p.heads + head) * 72u; }
 
 //#if COMBINE
-var<workgroup> mags: array<f32, 32>;
+var<workgroup> mags: array<f32, QUADS>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(max(64u, HD / 2u))
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let t = wg.x;
     let head = wg.y;
-    let quad = li & 31u;
+    let quad = li % QUADS;
     let count = (visible(t).y - origin(t) + stretch() - 1u) / stretch();
 
     var peak = -1e30;
@@ -77,12 +80,18 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         let at = slot(i, t, head);
         let a = parts[at + 64u];
         let e = exp(a.x - peak);
-        total = fma(e, a.y + parts[at + 65u].y, total);
-        acc = fma(vec4<f32>(e), parts[at + quad] + parts[at + 32u + quad], acc);
+        var share = a.y;
+        var sum = parts[at + quad];
+        for (var c = 1u; c < COPIES; c++) {
+            share += parts[at + 64u + c].y;
+            sum += parts[at + c * QUADS + quad];
+        }
+        total = fma(e, share, total);
+        acc = fma(vec4<f32>(e), sum, acc);
     }
     acc *= 1.0 / total;
 //#if KV_BITS == 4
-    if (li < 32u) {
+    if (li < QUADS) {
         for (var i = 0u; i < 4u; i++) { tmp[li * 4u + i] = acc[i]; }
     }
     workgroupBarrier();
@@ -94,18 +103,18 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     acc *= gate;
 //#endif
 
-    // Quantise the 128 outputs: 8 lanes share each block of 32.
-    if (li < 32u) {
+    // Quantise the outputs: 8 lanes share each block of 32.
+    if (li < QUADS) {
         let a = abs(acc);
         mags[li] = max(max(a.x, a.y), max(a.z, a.w));
     }
     workgroupBarrier();
-    if (li < 32u) {
+    if (li < QUADS) {
         var top = 0.0;
-        for (var i = 0u; i < 8u; i++) { top = max(top, mags[(li & 24u) + i]); }
+        for (var i = 0u; i < 8u; i++) { top = max(top, mags[(li & ~7u) + i]); }
         let inv = select(0.0, 127.0 / top, top > 0.0);
-        xq[(t * p.x_stride + head * 4u) * 8u + li] = pack4xI8(vec4<i32>(round(acc * inv)));
-        if ((li & 7u) == 0u) { xs[t * p.x_stride + head * 4u + (li >> 3u)] = top / 127.0; }
+        xq[(t * p.x_stride + head * BLOCKS32) * 8u + li] = pack4xI8(vec4<i32>(round(acc * inv)));
+        if ((li & 7u) == 0u) { xs[t * p.x_stride + head * BLOCKS32 + (li >> 3u)] = top / 127.0; }
     }
 }
 //#else
@@ -122,9 +131,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let first = origin(t0) + wg.z * stretch();
     let stop = min(end, first + stretch());
 
-    // Each lane sums four of the 128 values over half of every tile.
-    let quad = li & 31u;
-    let half = li & 32u;
+    let quad = li % QUADS;
+    let share = li / QUADS;
+    let mine = share * (64u / COPIES);
     var acc: array<vec4<f32>, TOKENS>;
     var total: array<f32, TOKENS>;
     var peak: array<f32, TOKENS>;
@@ -136,12 +145,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         var s: array<f32, TOKENS>;
         if (pos < stop) {
             let entry = ((pos % p.slots) * p.kv_heads + kv) * KV_WORDS;
-            for (var b = 0u; b < 4u; b++) {
+            for (var b = 0u; b < BLOCKS32; b++) {
                 var part: array<f32, TOKENS>;
                 for (var i = b * 8u; i < b * 8u + 8u; i++) {
                     let k = key4(entry, i);
                     for (var t = 0u; t < TOKENS; t++) {
-                        part[t] = dot_add(q[((t0 + t) * p.heads + head) * 32u + i], k, part[t]);
+                        part[t] = dot_add(q[((t0 + t) * p.heads + head) * QUADS + i], k, part[t]);
                     }
                 }
                 let scale = key_scale(entry, b);
@@ -150,8 +159,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         }
         for (var t = 0u; t < TOKENS; t++) {
             let see = visible(t0 + t);
-            // 1 / sqrt(128)
-            s[t] = select(-1e30, s[t] * 0.08838834764831845, pos >= see.x && pos < see.y);
+            s[t] = select(-1e30, s[t] * SCALE, pos >= see.x && pos < see.y);
             score[t * 64u + li] = s[t];
         }
         workgroupBarrier();
@@ -180,7 +188,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         }
         workgroupBarrier();
 
-        for (var i = half; i < min(half + 32u, max(stop - base, half)); i++) {
+        for (var i = mine; i < min(mine + 64u / COPIES, max(stop - base, mine)); i++) {
             let v = value4((((base + i) % p.slots) * p.kv_heads + kv) * KV_WORDS, quad);
             for (var t = 0u; t < TOKENS; t++) {
                 let e = score[t * 64u + i];
@@ -193,8 +201,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
     for (var t = 0u; t < TOKENS; t++) {
         let at = slot(wg.z, t0 + t, head);
-        parts[at + li] = acc[t];
-        if (quad == 0u) { parts[at + 64u + (li >> 5u)] = vec4<f32>(peak[t], total[t], 0.0, 0.0); }
+        if (share < COPIES) { parts[at + li] = acc[t]; }
+        if (quad == 0u && share < COPIES) { parts[at + 64u + share] = vec4<f32>(peak[t], total[t], 0.0, 0.0); }
     }
 }
 //#endif

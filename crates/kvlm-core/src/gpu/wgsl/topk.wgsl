@@ -11,8 +11,8 @@ struct Params { groups: u32, vocab: u32, pad0: u32, pad1: u32 }
 @group(0) @binding(2) var<storage, read_write> best: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> cand: array<vec2<f32>>; // (logit, bitcast id)
 
-const LANE: u32 = 16u; // groups per lane: 256 * 16 * 32 = 131072 >= vocabulary
-var<workgroup> v: array<vec2<f32>, 32 * TOPK>;
+// Constants from Rust: TOPK, LANE (groups per lane: 256 * LANE * 32 >= vocabulary).
+var<workgroup> v: array<vec2<f32>, max(32, LANE) * TOPK>;
 var<workgroup> chosen: array<u32, TOPK>;
 
 fn above(a: vec2<f32>, b: vec2<f32>) -> bool {

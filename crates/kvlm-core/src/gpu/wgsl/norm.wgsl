@@ -2,6 +2,8 @@
 //   ADD:  h += post_norm(y)          residual update (post-norm only if POST)
 //   then  x  = pre_norm(h) -> i8     input of the next product
 // OUTF also writes x as floats (the drafter's dynamic convolution needs them).
+//
+// CHUNKS is the width in units of 2048, rounded up. x_stride has room for whole chunks.
 
 struct Params { width: u32, y_stride: u32, x_stride: u32, out_rows: u32 }
 
@@ -48,30 +50,60 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     // Only the last `out_rows` tokens of the batch need logits.
     src = st.n - p.out_rows + wg.x;
 //#endif
-    let i = (src * (p.width / 4u)) + li * 2u;
-    var a = h[i];
-    var b = h[i + 1u];
+    let from_h = src * (p.width / 4u);
+    // Each lane owns eight values of every 2048. Past the end of the width they stay zero.
+    var a: array<vec4<f32>, CHUNKS>;
+    var b: array<vec4<f32>, CHUNKS>;
+    for (var c = 0u; c < CHUNKS; c++) {
+        let i = c * 512u + li * 2u;
+        if (i * 4u < p.width) {
+            a[c] = h[from_h + i];
+            b[c] = h[from_h + i + 1u];
+        }
+    }
 //#if ADD
-    let j = src * (p.y_stride / 4u) + li * 2u;
-    let ya = y[j];
-    let yb = y[j + 1u];
+    let from_y = src * (p.y_stride / 4u);
+    var r = 1.0;
 //#if POST
-    let r = inverseSqrt(fma(total(li, dot_add(yb, yb, dot_add(ya, ya, 0.0))), 1.0 / f32(p.width), EPS));
-    a = fma(ya, r * post[li * 2u], a);
-    b = fma(yb, r * post[li * 2u + 1u], b);
+    var square = 0.0;
+    for (var c = 0u; c < CHUNKS; c++) {
+        let i = c * 512u + li * 2u;
+        if (i * 4u < p.width) {
+            let ya = y[from_y + i];
+            let yb = y[from_y + i + 1u];
+            square = dot_add(yb, yb, dot_add(ya, ya, square));
+        }
+    }
+    r = inverseSqrt(fma(total(li, square), 1.0 / f32(p.width), EPS));
+//#endif
+    for (var c = 0u; c < CHUNKS; c++) {
+        let i = c * 512u + li * 2u;
+        if (i * 4u < p.width) {
+//#if POST
+            a[c] = fma(y[from_y + i], r * post[i], a[c]);
+            b[c] = fma(y[from_y + i + 1u], r * post[i + 1u], b[c]);
 //#else
-    a += ya;
-    b += yb;
+            a[c] += y[from_y + i];
+            b[c] += y[from_y + i + 1u];
 //#endif
-    h[i] = a;
-    h[i + 1u] = b;
+            h[from_h + i] = a[c];
+            h[from_h + i + 1u] = b[c];
+        }
+    }
 //#endif
-    let q = inverseSqrt(fma(total(li, dot_add(b, b, dot_add(a, a, 0.0))), 1.0 / f32(p.width), EPS));
-    a *= q * pre[li * 2u];
-    b *= q * pre[li * 2u + 1u];
+    var sum = 0.0;
+    for (var c = 0u; c < CHUNKS; c++) { sum = dot_add(b[c], b[c], dot_add(a[c], a[c], sum)); }
+    let q = inverseSqrt(fma(total(li, sum), 1.0 / f32(p.width), EPS));
+    for (var c = 0u; c < CHUNKS; c++) {
+        let i = c * 512u + li * 2u;
+        if (i * 4u < p.width) {
+            a[c] *= q * pre[i];
+            b[c] *= q * pre[i + 1u];
 //#if OUTF
-    xf[wg.x * (p.width / 4u) + li * 2u] = a;
-    xf[wg.x * (p.width / 4u) + li * 2u + 1u] = b;
+            xf[wg.x * (p.width / 4u) + i] = a[c];
+            xf[wg.x * (p.width / 4u) + i + 1u] = b[c];
 //#endif
-    quantize8(li, wg.x * p.x_stride, a, b);
+        }
+        quantize8(li, wg.x * p.x_stride + c * 64u, a[c], b[c]);
+    }
 }

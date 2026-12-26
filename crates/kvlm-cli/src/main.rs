@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use kvlm_core::{
     Engine, EngineOptions, Event, GenParams, KvPrecision, SamplingParams, Speculation,
     chat::{Message, Role, build_prompt},
-    fetch, gpu, looped,
+    fetch, gpu, library, looped,
     tokenizer::StreamDecoder,
 };
 use std::io::Write;
@@ -14,11 +14,13 @@ use std::io::Write;
 const HELP: &str = "\
 kvlm-cli download                 fetch the model (1.28 GB)
 kvlm-cli devices                  list the GPUs
+kvlm-cli models                   list the models on this computer, Ollama's included
 kvlm-cli run [options] <message>  answer one message
 kvlm-cli bench [options] <file>   time every prompt in a file, one per line
 kvlm-cli serve [options]          answer other programs on this computer like Ollama does
 kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model needed
 
+  --model <name or file>          a name from `models`, or a GGUF file (default: lfm3:1.7b)
   --draft adaptive|always|off     DFlash 2 speculative decoding (default: adaptive)
   --kv f16|q8|q4                  conversation cache format (default: q8)
   --device <n>                    GPU number from `devices`
@@ -31,6 +33,7 @@ kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model
   --net <name>                    solve: run this network on its raw input format, unchecked";
 
 struct Options {
+    model: String,
     draft: Speculation,
     kv: KvPrecision,
     device: Option<usize>,
@@ -46,6 +49,7 @@ struct Options {
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let mut o = Options {
+        model: library::DEFAULT.into(),
         draft: Speculation::Adaptive,
         kv: KvPrecision::default(),
         device: None,
@@ -61,6 +65,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
     while let Some(a) = args.next() {
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
+            "--model" => o.model = value()?,
             "--draft" => {
                 o.draft = match value()?.as_str() {
                     "adaptive" => Speculation::Adaptive,
@@ -104,6 +109,12 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        "models" => {
+            for m in library::list() {
+                println!("{:<32} {:>6.2} GB{}", m.name, m.bytes as f64 / 1e9, if m.draft.is_some() { "  with a drafter" } else { "" });
+            }
+            Ok(())
+        }
         "run" if !o.rest.is_empty() => run(&o),
         "bench" if o.rest.len() == 1 => bench(&o),
         "serve" if o.rest.is_empty() => {
@@ -133,24 +144,24 @@ fn download() -> Result<()> {
 }
 
 fn load(o: &Options) -> Result<Engine> {
-    let dir = fetch::models_dir();
-    if !fetch::TARGET.present(&dir) {
-        bail!("the model is not in {}; run `kvlm-cli download` first", dir.display());
+    if o.model == library::DEFAULT && library::default_model().is_none() {
+        bail!("the model is not in {}; run `kvlm-cli download` first", fetch::models_dir().display());
     }
-    let draft = (o.draft != Speculation::Off && fetch::DRAFT.present(&dir)).then(|| dir.join(fetch::DRAFT.name));
-    Engine::load(&EngineOptions { model: dir.join(fetch::TARGET.name), draft, device: o.device, kv: o.kv }, |_| {})
+    let m = library::find(&o.model)?;
+    let draft = m.draft.filter(|_| o.draft != Speculation::Off);
+    Engine::load(&EngineOptions { model: m.path, draft, device: o.device, kv: o.kv }, |_| {})
 }
 
 fn run(o: &Options) -> Result<()> {
     let mut e = load(o)?;
     let prompt = build_prompt(&e.tokenizer, &[Message::new(Role::User, o.rest.join(" "))], o.thinking)?;
-    let sampling = if o.greedy { SamplingParams::greedy() } else { SamplingParams::default() };
+    let sampling = if o.greedy { SamplingParams::greedy() } else { SamplingParams::recommended(&e.config().arch, o.thinking && e.thinks()) };
     let params = GenParams { sampling, speculation: o.draft, max_tokens: o.max.unwrap_or(4096), copy_drafts: o.copy, ..Default::default() };
     let tok = e.tokenizer.clone();
     let mut decoder = StreamDecoder::default();
     let stats = e.generate(&prompt, &params, |ev| {
         if let Event::Tokens { ids, .. } = ev {
-            let text: String = ids.iter().filter(|&&t| t != tok.eos).map(|&t| decoder.push(tok.piece(t))).collect();
+            let text: String = ids.iter().filter(|&&t| !tok.is_end(t)).map(|&t| decoder.push(tok.piece(t))).collect();
             print!("{text}");
             // A closed pipe means nobody is reading any more.
             return std::io::stdout().flush().is_ok();

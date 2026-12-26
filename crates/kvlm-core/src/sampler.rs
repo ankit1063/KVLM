@@ -1,6 +1,7 @@
 //! Turns the GPU's candidate list into one token.
 
 /// Sampling settings. `Default` is LiquidAI's recommendation for LFM3.
+/// [`recommended`](Self::recommended) has those of the other families.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplingParams {
     /// 0 means greedy.
@@ -19,6 +20,18 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
+    /// What the makers of a model recommend, by the architecture in its file.
+    pub fn recommended(arch: &str, thinking: bool) -> Self {
+        let p = |temperature, top_k, top_p| Self { temperature, top_k, top_p, repeat_penalty: 1.0, seed: 0 };
+        match arch {
+            "qwen3" if thinking => p(0.6, 20, 0.95),
+            "qwen3" => p(0.7, 20, 0.8),
+            "gemma3" => p(1.0, 64, 0.95),
+            "llama" => p(0.6, 50, 0.9),
+            "mistral3" => p(0.15, 50, 1.0),
+            _ => Self::default(),
+        }
+    }
     pub fn greedy() -> Self {
         Self { temperature: 0.0, repeat_penalty: 1.0, ..Self::default() }
     }

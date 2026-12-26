@@ -1,12 +1,47 @@
-//! Byte-level BPE tokenizer read from GGUF metadata.
+//! Tokenizers read from GGUF metadata: byte-level BPE, and SentencePiece as Gemma and the older
+//! Llama and Mistral models use it.
 
-use crate::gguf::Gguf;
-use anyhow::{Context, Result, ensure};
+use crate::chat::ChatFormat;
+use crate::gguf::{Gguf, Value};
+use anyhow::{Context, Result, bail, ensure};
 use fancy_regex::Regex;
 use std::{cmp::Reverse, collections::{BinaryHeap, HashMap}};
 
-/// Llama-3 style pre-tokenizer split, which the LFM2/LFM3 vocabularies use.
-const SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// How a BPE tokenizer cuts text into words before it merges bytes.
+const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// The pattern for a `tokenizer.ggml.pre`, and whether a word that is a token as a whole skips
+/// the merges (`ignore_merges` in Hugging Face terms).
+fn word_pattern(pre: &str) -> Option<(&'static str, bool)> {
+    Some(match pre {
+        "lfm2" | "llama3" | "llama-v3" | "llama-bpe" => (LLAMA3, true),
+        "tekken" => (TEKKEN, true),
+        "qwen2" | "deepseek-r1-qwen" => (QWEN2, false),
+        "qwen35" => (QWEN35, false),
+        _ => return None,
+    })
+}
+
+/// How words become tokens.
+enum Method {
+    /// Merge neighbours in the order of a list of pairs.
+    Bpe {
+        split: Regex,
+        /// `(left, right) -> (rank, merged)`.
+        merges: HashMap<(u32, u32), (u32, u32)>,
+        byte_token: [u32; 256],
+    },
+    /// Merge neighbours into the token with the highest score. Text is not cut into words.
+    Spm {
+        scores: Vec<f32>,
+        byte_token: [u32; 256],
+        /// Text starts with an extra space.
+        space_first: bool,
+    },
+}
 
 pub struct Tokenizer {
     /// Raw bytes of each token.
@@ -14,15 +49,16 @@ pub struct Tokenizer {
     /// Control and user-defined tokens, longest first, matched before BPE runs.
     special: Vec<(String, u32)>,
     is_control: Vec<bool>,
-    /// `(left, right) -> (rank, merged)`.
-    merges: HashMap<(u32, u32), (u32, u32)>,
-    byte_token: [u32; 256],
-    /// Every ordinary token by its bytes. A word that is a token as a whole is never merged
-    /// from parts (`ignore_merges` in Hugging Face terms): some have no merge path at all.
+    method: Method,
+    /// Ordinary tokens by their bytes. For BPE only where whole words skip the merges: some of
+    /// those tokens have no merge path at all.
     whole: HashMap<Vec<u8>, u32>,
-    split: Regex,
-    pub bos: u32,
-    pub eos: u32,
+    /// Starts every text, if the model wants one.
+    pub bos: Option<u32>,
+    /// Tokens that end a reply.
+    ends: Vec<u32>,
+    /// How this model marks the turns of a conversation, if KVLM knows it.
+    pub format: Option<ChatFormat>,
 }
 
 /// GPT-2's printable stand-in for each byte.
@@ -41,8 +77,13 @@ impl Tokenizer {
             let a = g.get(k)?.as_array().with_context(|| format!("{k} is not a list"))?;
             Ok(a.iter().map(|v| v.as_str().unwrap_or_default()).collect())
         };
-        let pre = g.get("tokenizer.ggml.pre")?.as_str().unwrap_or_default();
-        ensure!(matches!(pre, "lfm2" | "llama3" | "llama-bpe"), "unsupported pre-tokenizer '{pre}'");
+        let text = |k: &str| g.meta.get(k).and_then(Value::as_str).unwrap_or_default();
+        let arch = text("general.architecture");
+        let spm = match text("tokenizer.ggml.model") {
+            "gpt2" => false,
+            "llama" => true,
+            other => bail!("KVLM cannot read tokenizers of type '{other}' yet"),
+        };
         let tokens = strings("tokenizer.ggml.tokens")?;
         let types = g.get("tokenizer.ggml.token_type")?.as_array().context("token_type is not a list")?;
         ensure!(types.len() == tokens.len(), "token type list does not match the vocabulary");
@@ -61,6 +102,10 @@ impl Tokenizer {
                 is_control[i] = ty == 3;
                 special.push((t.to_owned(), i as u32));
                 pieces.push(t.as_bytes().to_vec());
+            } else if spm {
+                // 6 = a single byte, written `<0x0A>`. The low line stands for a space.
+                let byte = (ty == 6).then(|| u8::from_str_radix(t.get(3..5)?, 16).ok()).flatten();
+                pieces.push(byte.map_or_else(|| t.replace('\u{2581}', " ").into_bytes(), |b| vec![b]));
             } else {
                 pieces.push(t.chars().filter_map(|c| to_byte.get(&c).copied()).collect());
             }
@@ -68,33 +113,60 @@ impl Tokenizer {
         special.retain(|(t, _)| !t.is_empty());
         special.sort_by_key(|(t, _)| Reverse(t.len()));
 
-        let mut merges = HashMap::new();
-        for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
-            let Some((a, b)) = m.split_once(' ') else { continue };
-            if let (Some(&l), Some(&r), Some(&id)) = (ids.get(a), ids.get(b), ids.get(format!("{a}{b}").as_str())) {
-                merges.entry((l, r)).or_insert((rank as u32, id));
-            }
-        }
-        let whole = (pieces.iter().zip(types).enumerate())
+        let mut whole: HashMap<Vec<u8>, u32> = (pieces.iter().zip(types).enumerate())
             .filter(|(_, (_, ty))| ty.as_usize() == Some(1))
             .map(|(i, (p, _))| (p.clone(), i as u32))
             .collect();
         let mut byte_token = [0; 256];
         for (b, c) in chars.iter().enumerate() {
-            let s = c.to_string();
+            let s = if spm { format!("<0x{b:02X}>") } else { c.to_string() };
             byte_token[b] = *ids.get(s.as_str()).with_context(|| format!("vocabulary lacks byte {b}"))?;
         }
-        Ok(Self {
-            pieces,
-            special,
-            is_control,
-            merges,
-            byte_token,
-            whole,
-            split: Regex::new(SPLIT)?,
-            bos: g.usize("tokenizer.ggml.bos_token_id")? as u32,
-            eos: g.usize("tokenizer.ggml.eos_token_id")? as u32,
-        })
+        let flag = |k: &str| g.meta.get(&format!("tokenizer.ggml.{k}")).and_then(Value::as_bool);
+        let method = if spm {
+            let scores = g.get("tokenizer.ggml.scores")?.as_array().context("scores is not a list")?;
+            ensure!(scores.len() == tokens.len(), "token score list does not match the vocabulary");
+            Method::Spm {
+                scores: scores.iter().map(|s| s.as_f32().unwrap_or(f32::MIN)).collect(),
+                byte_token,
+                space_first: flag("add_space_prefix").unwrap_or(arch != "gemma3"),
+            }
+        } else {
+            let pre = text("tokenizer.ggml.pre");
+            let (pattern, skip) = word_pattern(pre).with_context(|| format!("unsupported pre-tokenizer '{pre}'"))?;
+            if !skip {
+                whole.clear();
+            }
+            let mut merges = HashMap::new();
+            for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
+                let Some((a, b)) = m.split_once(' ') else { continue };
+                if let (Some(&l), Some(&r), Some(&id)) = (ids.get(a), ids.get(b), ids.get(format!("{a}{b}").as_str())) {
+                    merges.entry((l, r)).or_insert((rank as u32, id));
+                }
+            }
+            Method::Bpe { split: Regex::new(pattern)?, merges, byte_token }
+        };
+
+        let id = |k: &str| g.usize(&format!("tokenizer.ggml.{k}")).ok().map(|id| id as u32);
+        // LFM3 files leave the first token to the chat template.
+        let bos = id("bos_token_id").filter(|_| arch == "lfm3" || flag("add_bos_token").unwrap_or(true));
+        let mut ends: Vec<u32> = ["eos_token_id", "eot_token_id", "eom_token_id"].iter().filter_map(|k| id(k)).collect();
+        const ENDS: [&str; 6] =
+            ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<end_of_turn>"];
+        ends.extend(special.iter().filter(|(t, _)| ENDS.contains(&t.as_str())).map(|s| s.1));
+        ensure!(!ends.is_empty(), "the file does not say which token ends a reply");
+        let format = ChatFormat::detect(arch, |t| special.iter().any(|(s, _)| s == t));
+        Ok(Self { pieces, special, is_control, method, whole, bos, ends, format })
+    }
+
+    /// Whether the model can reason in `<think>` tags before it answers.
+    pub fn thinks(&self) -> bool {
+        self.format.is_some_and(ChatFormat::thinks)
+    }
+
+    /// Whether a token ends the reply.
+    pub fn is_end(&self, id: u32) -> bool {
+        self.ends.contains(&id)
     }
 
     pub fn vocab(&self) -> usize {
@@ -132,17 +204,70 @@ impl Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
-        let mut done = 0;
-        for m in self.split.find_iter(text).flatten() {
-            self.bpe(&text.as_bytes()[done..m.end()], out);
-            done = m.end();
+        match &self.method {
+            Method::Bpe { split, merges, byte_token } => {
+                let mut done = 0;
+                for m in split.find_iter(text).flatten() {
+                    self.bpe(&text.as_bytes()[done..m.end()], merges, byte_token, out);
+                    done = m.end();
+                }
+                // Normally empty: the pattern covers every character.
+                self.bpe(&text.as_bytes()[done..], merges, byte_token, out);
+            }
+            Method::Spm { scores, byte_token, space_first } => {
+                let spaced = (*space_first && !text.is_empty()).then(|| format!(" {text}"));
+                self.spm(spaced.as_deref().unwrap_or(text), scores, byte_token, out);
+            }
         }
-        // Normally empty: the pattern covers every character.
-        self.bpe(&text.as_bytes()[done..], out);
+    }
+
+    /// SentencePiece: start from single characters and join the two neighbours that make the
+    /// token with the highest score, the leftmost first. What is no token becomes bytes.
+    fn spm(&self, text: &str, scores: &[f32], byte_token: &[u32; 256], out: &mut Vec<u32>) {
+        let bytes = text.as_bytes();
+        // Piece `i` covers `start[i]..end[i]`. An empty one was joined to its left neighbour.
+        let start: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let n = start.len();
+        let mut end: Vec<usize> = start.iter().copied().skip(1).chain([bytes.len()]).collect();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut heap = BinaryHeap::new();
+        let push = |heap: &mut BinaryHeap<_>, end: &[usize], l: usize, r: usize| {
+            if let Some(&id) = self.whole.get(&bytes[start[l]..end[r]]) {
+                // Turns the order of floats into that of integers.
+                let bits = scores[id as usize].to_bits() as i32;
+                heap.push((bits ^ ((bits >> 31) as u32 >> 1) as i32, Reverse(l), r, end[r]));
+            }
+        };
+        for r in 1..n {
+            push(&mut heap, &end, r - 1, r);
+        }
+        while let Some((_, Reverse(l), r, to)) = heap.pop() {
+            // Skip entries whose pieces have changed in the meantime.
+            if end[l] == start[l] || next[l] != r || end[r] != to {
+                continue;
+            }
+            end[l] = to;
+            end[r] = start[r];
+            next[l] = next[r];
+            if next[l] < n {
+                prev[next[l]] = l;
+                push(&mut heap, &end, l, next[l]);
+            }
+            if l > 0 {
+                push(&mut heap, &end, prev[l], l);
+            }
+        }
+        for piece in (0..n).map(|i| &bytes[start[i]..end[i]]).filter(|p| !p.is_empty()) {
+            match self.whole.get(piece) {
+                Some(&id) => out.push(id),
+                None => out.extend(piece.iter().map(|&b| byte_token[b as usize])),
+            }
+        }
     }
 
     /// Greedy lowest-rank merging with a heap, `O(n log n)` in the word length.
-    fn bpe(&self, word: &[u8], out: &mut Vec<u32>) {
+    fn bpe(&self, word: &[u8], merges: &HashMap<(u32, u32), (u32, u32)>, byte_token: &[u32; 256], out: &mut Vec<u32>) {
         if let Some(&id) = self.whole.get(word) {
             out.push(id);
             return;
@@ -152,12 +277,12 @@ impl Tokenizer {
         }
         const DEAD: u32 = u32::MAX;
         let n = word.len();
-        let mut tok: Vec<u32> = word.iter().map(|&b| self.byte_token[b as usize]).collect();
+        let mut tok: Vec<u32> = word.iter().map(|&b| byte_token[b as usize]).collect();
         let mut next: Vec<usize> = (1..=n).collect();
         let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
         let mut heap = BinaryHeap::new();
         let push = |heap: &mut BinaryHeap<_>, tok: &[u32], l: usize, r: usize| {
-            if let Some(&(rank, _)) = self.merges.get(&(tok[l], tok[r])) {
+            if let Some(&(rank, _)) = merges.get(&(tok[l], tok[r])) {
                 heap.push(Reverse((rank, l, r, tok[l], tok[r])));
             }
         };
@@ -169,7 +294,7 @@ impl Tokenizer {
             if tok[l] != tl || tok[r] != tr || next[l] != r {
                 continue;
             }
-            tok[l] = self.merges[&(tl, tr)].1;
+            tok[l] = merges[&(tl, tr)].1;
             tok[r] = DEAD;
             next[l] = next[r];
             if next[l] < n {

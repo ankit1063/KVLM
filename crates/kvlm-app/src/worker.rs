@@ -168,7 +168,7 @@ fn generate(
         send(match ev {
             Event::Prompt { done, total } => Update::Prompt { done, total },
             Event::Tokens { ids, stats } => {
-                let text = ids.iter().filter(|&&t| t != tok.eos).map(|&t| decoder.push(tok.piece(t))).collect();
+                let text = ids.iter().filter(|&&t| !tok.is_end(t)).map(|&t| decoder.push(tok.piece(t))).collect();
                 let drafted = stats.rounds > rounds;
                 rounds = stats.rounds;
                 Update::Tokens { text, gained: ids.len(), drafted, stats: stats.clone() }

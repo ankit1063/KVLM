@@ -40,13 +40,14 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
         }
     }
     const QUANT: &str = include_str!("wgsl/quant.wgsl");
+    const WEIGHTS: &str = include_str!("wgsl/weights.wgsl");
     const KV: &str = include_str!("wgsl/kv.wgsl");
     const KV_READ: &str = include_str!("wgsl/kv_read.wgsl");
     let parts: &[&str] = match kernel {
-        Kernel::MatMul => &[include_str!("wgsl/matmul.wgsl")],
-        Kernel::MatMulUnits => &[include_str!("wgsl/matmul_units.wgsl")],
+        Kernel::MatMul => &[WEIGHTS, include_str!("wgsl/matmul.wgsl")],
+        Kernel::MatMulUnits => &[WEIGHTS, include_str!("wgsl/matmul_units.wgsl")],
         Kernel::Tiles => &[include_str!("wgsl/tiles.wgsl")],
-        Kernel::Embed => &[include_str!("wgsl/embed.wgsl")],
+        Kernel::Embed => &[WEIGHTS, include_str!("wgsl/embed.wgsl")],
         Kernel::Norm => &[QUANT, include_str!("wgsl/norm.wgsl")],
         Kernel::Capture => &[QUANT, include_str!("wgsl/capture.wgsl")],
         Kernel::SwiGlu => &[QUANT, include_str!("wgsl/swiglu.wgsl")],

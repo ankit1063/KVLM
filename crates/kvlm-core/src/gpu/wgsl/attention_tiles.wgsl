@@ -1,11 +1,15 @@
 // Prepare the input of attention_units.wgsl: half-float tiles of 16 x 16.
 //
-// QUERIES  one workgroup per token and 8 heads:
+// QUERIES  one workgroup per token and 256 / QUADS heads:
 //            qt[token / 16][head][column / 16][token % 16][column % 16]
-// else     one workgroup per 8 positions and key/value head. Every head and token of the batch
+// else     one workgroup per 256 / QUADS positions and key/value head. Every head and token of the batch
 //          then reads the same decoded entries, instead of decoding them again:
 //            kt, vt[position / 16][kv head][column / 16][position % 16][column % 16]
 //          Positions count from the first one the batch can see, rounded down to a tile.
+
+// Pieces of 16 values in a head, and heads or positions per workgroup.
+const PIECES: u32 = HD / 16u;
+const PER_GROUP: u32 = 256u / QUADS;
 
 struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u32, y_stride: u32, gate_offset: u32, pad: u32 }
 
@@ -17,11 +21,11 @@ struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u3
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let t = wg.x;
-    let head = wg.y * 8u + (li >> 5u);
-    let quad = li & 31u;
-    if (head >= p.heads) { return; }
-    let to = (((t >> 4u) * p.heads + head) * 8u + (quad >> 2u)) * 64u + (t & 15u) * 4u + (quad & 3u);
-    qt[to] = vec4<f16>(q[(t * p.heads + head) * 32u + quad]);
+    let head = wg.y * PER_GROUP + li / QUADS;
+    let quad = li % QUADS;
+    if (head >= p.heads || li >= PER_GROUP * QUADS) { return; }
+    let to = (((t >> 4u) * p.heads + head) * PIECES + (quad >> 2u)) * 64u + (t & 15u) * 4u + (quad & 3u);
+    qt[to] = vec4<f16>(q[(t * p.heads + head) * QUADS + quad]);
 }
 //#else
 @group(0) @binding(2) var<storage, read_write> kc: array<u32>;
@@ -33,13 +37,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let near = st.past + 1u - min(st.past + 1u, p.window);
-    let rel = wg.x * 8u + (li >> 5u);
+    let rel = wg.x * PER_GROUP + li / QUADS;
     let pos = near - near % 16u + rel;
-    if (pos >= st.past + st.n) { return; }
+    if (pos >= st.past + st.n || li >= PER_GROUP * QUADS) { return; }
     let kv = wg.y;
-    let quad = li & 31u;
+    let quad = li % QUADS;
     let entry = ((pos % p.slots) * p.kv_heads + kv) * KV_WORDS;
-    let to = (((rel >> 4u) * p.kv_heads + kv) * 8u + (quad >> 2u)) * 64u + (rel & 15u) * 4u + (quad & 3u);
+    let to = (((rel >> 4u) * p.kv_heads + kv) * PIECES + (quad >> 2u)) * 64u + (rel & 15u) * 4u + (quad & 3u);
     kt[to] = vec4<f16>(key4(entry, quad) * key_scale(entry, quad >> 3u));
     vt[to] = vec4<f16>(value4(entry, quad));
 }
