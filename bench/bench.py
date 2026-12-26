@@ -26,7 +26,7 @@ times and the run with the median time counts, so use an odd number. Speeds are 
 over total seconds of a set, as each engine reports them. "memory" is what nvidia-smi shows at most.
 """
 
-import argparse, contextlib, json, os, subprocess, tempfile, threading, time, urllib.request
+import ctypes, argparse, contextlib, json, os, subprocess, tempfile, threading, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -85,6 +85,15 @@ def ollama(model, plain, file, runs, most):
     return rows
 
 
+def full_speed(process):
+    """Windows slows programs in the background down. KVLM switches that off for itself, so do
+    the same for the others that are started here."""
+    if os.name != "nt" or os.environ.get("SLOWED"):
+        return
+    state = (ctypes.c_ulong * 3)(1, 1 | 4, 0)
+    ctypes.windll.kernel32.SetProcessInformation(ctypes.c_void_p(int(process._handle)), 4, state, 12)
+
+
 @contextlib.contextmanager
 def llama_server(model, plain, extra=()):
     """llama-server on the model file that Ollama uses. Gives the address to ask."""
@@ -105,6 +114,7 @@ def llama_server(model, plain, extra=()):
     if cuda.exists():
         env |= dict(PATH=f"{cuda};{server.parent};{env['PATH']}", GGML_BACKEND_PATH=str(cuda / "ggml-cuda.dll"))
     process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    full_speed(process)
     try:
         for _ in range(240):
             try:

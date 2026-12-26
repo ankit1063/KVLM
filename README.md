@@ -36,6 +36,8 @@ The downloads are not signed with a paid developer certificate, so both systems 
 
 ## Benchmarks
 
+> **Correction, 26 December 2026:** the numbers for Ollama and llama.cpp below are too low. Windows slows programs that run in the background, and KVLM switches that off for itself. The other two ran slowed. In a check with Gemma 3 1B, llama.cpp wrote 12% faster and read short questions over 50% faster without the slowdown. Everything is being measured again with all programs at full speed. The Muse Glimmer table is not affected.
+
 Measured on 26 December 2026 against Ollama 0.40.24 and the llama.cpp server that comes with it (CUDA), on a laptop with an NVIDIA RTX 4070 (8 GB, driver 621.47), an Intel i7-14700HX and Windows 11. All three read the same model files. Decoding is greedy, KVLM uses its default 8-bit cache, and every program works for ten seconds before it is measured. Bold is the best of a row. These are interim numbers: a larger run, with more programs, will replace them.
 
 **Writing with speculative decoding**, tokens per second over 40 different questions, replies of up to 256 tokens.
@@ -112,7 +114,6 @@ What to know about these numbers:
 - KVLM is behind in some rows. [LIMITATIONS.md](LIMITATIONS.md) lists them.
 - Drafting helps most where text is predictable. On short maths and code questions Qwen3 8B reached 317 tokens per second with its drafter, on general ones 90, and 46 without.
 - The 40 questions were run once each. The writing and reading tables were measured shortly before the last speed fix for short questions, which the last table includes.
-- KVLM asks Windows for full speed when it runs in the background. The other programs do not, which may cost them a little.
 
 Run it yourself with [`bench/bench.py`](bench/bench.py), which also explains how to set up the other programs.
 
