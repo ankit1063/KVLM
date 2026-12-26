@@ -636,7 +636,8 @@ impl GpuModel {
         let q_width = (cfg.attn.heads * d) as u64;
         let x_blocks = cfg.ffn.max(cfg.hidden).max(q_width as usize).div_ceil(32).next_multiple_of(64) as u64;
         let most_blocks = x_blocks.max(draft.as_ref().map_or(0, |d| d.fc.blocks as u64));
-        let rows = draft.as_ref().map_or(LONG_COPY, |d| d.cfg.block) as u64;
+        // Enough to work without the drafter too, which `drop_draft` may take away.
+        let rows = draft.as_ref().map_or(LONG_COPY, |d| d.cfg.block.max(LONG_COPY)) as u64;
         // Batched products round the row count up to a whole tile.
         let rows = rows.next_multiple_of(TILE as u64);
         let vocab = head.groups as u64 * 32;
@@ -743,6 +744,12 @@ impl GpuModel {
     /// The most positions the cache can grow to.
     pub fn context_limit(&self) -> usize {
         self.cfg.max_context.min(CONTEXT_LIMIT)
+    }
+
+    /// Free the drafter's memory. Forgets the caches, like [`Self::set_kv_precision`].
+    pub fn drop_draft(&mut self, kv: KvPrecision) -> Result<()> {
+        self.draft = None;
+        self.set_kv_precision(kv)
     }
 
     /// Use another cache format from now on. Forgets everything cached.

@@ -256,7 +256,16 @@ impl Engine {
                 return Ok(());
             }
         }
-        self.model.reserve(least)
+        let tight = self.model.reserve(least);
+        if tight.is_ok() || !self.has_draft() {
+            return tight;
+        }
+        // A slower reply is better than none.
+        self.reset();
+        self.model.drop_draft(self.options.kv)?;
+        self.options.draft = None;
+        self.saved = self.options.prompts.as_ref().and_then(|dir| Store::open(dir, &self.options).ok());
+        self.model.reserve(tokens).or_else(|_| self.model.reserve(least))
     }
 
     fn submit(&self, pass: Pass) {
