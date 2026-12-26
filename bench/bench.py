@@ -1,6 +1,6 @@
 """Compare KVLM with Ollama and llama.cpp on the same model files, prompts and GPU.
 
-    python bench/bench.py [<model> ...] [--engines kvlm ollama] [--sets short long edits]
+    python bench/bench.py [<model> ...] [--engines kvlm ollama] [--sets short long edits chat]
                           [--runs 3] [--max 384] [--json out.json]
 
 Models are names that both programs know, such as qwen3:4b; `kvlm-cli models` lists them. LFM3 has
@@ -18,7 +18,8 @@ Engines: kvlm          its normal settings
                        the GPU, flash attention, and for LFM3 the drafter with 15 tokens
          llama.cpp-plain  without a drafter
 
-Greedy decoding, one engine at a time, each prompt from an empty cache. Every prompt runs --runs
+Greedy decoding, one engine at a time, each prompt from an empty cache. Every program first
+works for ten seconds, so that the GPU and its driver settle. Every prompt runs --runs
 times and the run with the median time counts, so use an odd number. Speeds are total tokens
 over total seconds of a set, as each engine reports them. "memory" is what nvidia-smi shows at most.
 """
@@ -49,6 +50,15 @@ def post(path, body):
     return json.load(urllib.request.urlopen(request, timeout=300))
 
 
+def warm_up(ask):
+    """At least ten seconds of work, as much as KVLM does before it is measured."""
+    start = time.time()
+    n = 0
+    while time.time() < start + 10:
+        n += 1
+        ask(f"Count from {n} to {n + 200}.", 200)
+
+
 def ollama(model, plain, file, runs, most):
     options = dict(temperature=0, repeat_penalty=1.0, num_ctx=8192)
     body = dict(stream=False, model=model, options=options)
@@ -61,7 +71,7 @@ def ollama(model, plain, file, runs, most):
     def ask(text, most=most):
         return post("chat", body | dict(messages=[dict(role="user", content=text)], options=options | dict(num_predict=most)))
 
-    ask("Count from one to fifty.")
+    warm_up(ask)
     rows = []
     for i, prompt in enumerate(p for p in file.read_text(encoding="utf8").splitlines() if p.strip()):
         for run in range(runs):
@@ -117,7 +127,7 @@ def llama(model, plain, file, runs, most):
                                              {"Content-Type": "application/json"})
             return json.load(urllib.request.urlopen(request, timeout=300))["timings"]
 
-        ask("Count from one to fifty.")
+        warm_up(ask)
         rows = []
         for i, prompt in enumerate(p for p in file.read_text(encoding="utf8").splitlines() if p.strip()):
             for _ in range(runs):

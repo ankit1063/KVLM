@@ -1,0 +1,40 @@
+Write a Python function that merges two sorted lists and explain how it works.
+Explain how photosynthesis works to a ten year old.
+What are the main differences between TCP and UDP?
+Write a short story about a lighthouse keeper who finds a message in a bottle.
+List ten tips for sleeping better and explain each in one sentence.
+Write a SQL query that finds the three best paid employees in every department, and explain it.
+Summarise the causes of the First World War.
+Write a polite email to a landlord about a broken heater.
+How does a refrigerator keep food cold?
+Write a JavaScript function that debounces another function, with comments.
+A train travels 180 km in 2.5 hours. How long does it need for 420 km at the same speed? Show the steps.
+Give me a recipe for vegetable soup with quantities and steps.
+Compare electric cars with petrol cars in a table with five rows.
+Write a haiku about autumn, and then explain its imagery.
+What is a hash table, and when is it a bad choice?
+Write a Rust struct for a stack with push, pop and peek, and unit tests.
+Plan a three day trip to Rome for a family with two children.
+Explain the difference between weather and climate.
+Write a product description for a waterproof backpack.
+What are the advantages and disadvantages of working from home?
+Convert this to JSON: Anna, 34, Berlin, engineer; Luis, 28, Madrid, designer; Mei, 41, Taipei, doctor.
+Explain recursion with an example in Python that computes factorials.
+Write a cover letter for a job as a librarian.
+How do vaccines train the immune system?
+Write a bash script that backs up a folder to a dated archive and deletes archives older than 30 days.
+Describe the water cycle step by step.
+What should I consider before adopting a dog?
+Write an HTML page with a contact form and simple CSS.
+Explain Newton's three laws of motion with everyday examples.
+Translate into Spanish, French and German: The library opens at nine and closes at six.
+Write a dialogue between a customer and a waiter about a wrong order.
+What is inflation, and how do central banks fight it?
+Write a Python class for a bank account with deposit, withdraw and a transaction history.
+Give me a weekly workout plan for a beginner without equipment.
+Explain how a bill becomes a law in the United States.
+Write a function in C that reverses a string in place, and explain the pointer arithmetic.
+What are black holes and how do we know they exist?
+Write a motivational speech for a football team that is losing at half time.
+Explain what an API is to someone who does not program.
+List the planets of the solar system with one interesting fact about each.

@@ -74,7 +74,9 @@ jobs:
           mkdir -p out image
           cp -R dist/KVLM.app image/
           ln -s /Applications image/Applications
-          logged hdiutil create -volname KVLM -srcfolder image -ov -format UDZO out/KVLM-macos-arm64.dmg
+          # Its own estimate of the size is sometimes too small.
+          size=$(( $(du -sm image | cut -f1) + 64 ))
+          logged hdiutil create -size ${size}m -volname KVLM -srcfolder image -ov -format UDZO out/KVLM-macos-arm64.dmg
           cp target/release/kvlm-cli out/kvlm-cli-macos-arm64
       - uses: actions/upload-artifact@v4
         with:
