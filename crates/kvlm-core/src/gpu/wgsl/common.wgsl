@@ -22,6 +22,12 @@ struct State {
     penalty: f32,    // repetition penalty, 1 = off
     copied: u32,     // 1 if the current draft was copied from earlier text
     copy_failed: u32, // 1 if the last copied draft was mostly wrong
-    pad: u32,
-    tokens: array<u32, 512>,
+    picked: u32,     // 1 while layers read the picked tokens of a skimmed prompt, see skim.rs
+    // The tokens of the batch. For picked tokens their places in the text, and `past` counts only
+    // picked ones.
+    tokens: array<u32, 508>,
+    skipped: array<u32, 4>, // tokens that the layers of each section never saw
 }
+
+// How many tokens are in the cache of a layer that misses `skipped`.
+fn cached(past: u32, skipped: u32, picked: u32) -> u32 { return past - select(skipped, 0u, picked == 1u); }

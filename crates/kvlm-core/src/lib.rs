@@ -26,6 +26,8 @@ pub mod looped;
 pub mod prompts;
 pub mod reference;
 pub mod sampler;
+#[doc(hidden)]
+pub mod skim;
 pub mod tokenizer;
 
 pub use engine::{Engine, EngineOptions, Event, GenParams, GenStats, Speculation, StopReason};

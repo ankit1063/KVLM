@@ -4,15 +4,19 @@ use crate::config::ModelConfig;
 use crate::gguf::Gguf;
 use crate::prompts::{Store, WORTHWHILE};
 use crate::gpu::{Gpu, GpuModel, KvPrecision, MAX_BATCH, MemoryUse, OUT_RING, Pass, SHORTEST_COPY_ALONE, StateHead};
+use crate::skim;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::Tokenizer;
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 use std::{collections::{HashMap, VecDeque}, path::PathBuf, sync::Arc, time::Instant};
 
 /// Decode steps queued on the GPU before the first result is read back.
 const IN_FLIGHT: usize = 3;
 /// Reading ahead waits until this many tokens are new, or every key press would start it.
 const LEAST_AHEAD: usize = 128;
+/// Tokens of a reply to make room for along with its prompt.
+const REPLY: usize = 2048;
 /// Rolling caches keep enough history to step back this far without a checkpoint.
 const MAX_REWIND: usize = 240;
 
@@ -48,6 +52,9 @@ pub struct GenParams {
     pub copy_drafts: bool,
     /// Keep going after the end-of-turn token. For benchmarks.
     pub ignore_eos: bool,
+    /// Read very long prompts faster but less thoroughly: most layers read only the parts that
+    /// matter for the question. See skim.rs.
+    pub skim: bool,
 }
 
 impl Default for GenParams {
@@ -58,6 +65,7 @@ impl Default for GenParams {
             speculation: Speculation::default(),
             copy_drafts: true,
             ignore_eos: false,
+            skim: false,
         }
     }
 }
@@ -79,6 +87,8 @@ pub struct GenStats {
     pub cached_tokens: usize,
     /// Those of them that [`Engine::read_ahead`] had read.
     pub ahead_tokens: usize,
+    /// Prompt tokens that the last layers read, if the prompt was skimmed.
+    pub skimmed_to: Option<usize>,
     pub prompt_seconds: f64,
     pub generated: usize,
     /// Time from the first generated token to the latest one.
@@ -128,6 +138,8 @@ pub struct Engine {
     early: usize,
     /// Tokens at the end of `cached` that were read ahead of a question.
     ahead: usize,
+    /// Length of the skimmed prompt that `cached` starts with, or 0. It cannot be shortened.
+    skimmed: usize,
     saved: Option<Store>,
     options: EngineOptions,
     readbacks: Vec<wgpu::Buffer>,
@@ -152,6 +164,7 @@ impl Engine {
             checkpoint: 0,
             early: 0,
             ahead: 0,
+            skimmed: 0,
             // Without a usable folder the engine works as before.
             saved: opt.prompts.as_ref().and_then(|dir| Store::open(dir, opt).ok()),
             options: opt.clone(),
@@ -191,22 +204,31 @@ impl Engine {
         self.checkpoint = 0;
         self.early = 0;
         self.ahead = 0;
+        self.skimmed = 0;
+        self.model.set_skipped([0; 4]);
     }
 
     /// Make room for a text. If it does not fit in the GPU's memory with the default cache format,
     /// go on with a smaller one, which costs a little quality.
     fn make_room(&mut self, tokens: usize) -> Result<()> {
-        let tokens = tokens + self.model.block();
+        let least = tokens + self.model.block();
+        // Rather with some room for the reply.
+        let tokens = (least + REPLY).min(self.context_limit()).max(least);
         let full = self.model.reserve(tokens);
-        if full.is_ok() || tokens > self.context_limit() || self.kv_precision() != KvPrecision::Q8 {
+        if full.is_ok() || least > self.context_limit() {
             return full;
         }
-        self.reset();
-        self.options.kv = KvPrecision::Mixed;
-        self.model.set_kv_precision(self.options.kv)?;
-        // Caches on disk have the other format.
-        self.saved = self.options.prompts.as_ref().and_then(|dir| Store::open(dir, &self.options).ok());
-        self.model.reserve(tokens)
+        if self.kv_precision() == KvPrecision::Q8 {
+            self.reset();
+            self.options.kv = KvPrecision::Mixed;
+            self.model.set_kv_precision(self.options.kv)?;
+            // Caches on disk have the other format.
+            self.saved = self.options.prompts.as_ref().and_then(|dir| Store::open(dir, &self.options).ok());
+            if self.model.reserve(tokens).is_ok() {
+                return Ok(());
+            }
+        }
+        self.model.reserve(least)
     }
 
     fn submit(&self, pass: Pass) {
@@ -238,7 +260,8 @@ impl Engine {
         let Some(f) = store.find(prompt, rolls, MAX_REWIND).filter(|f| f.at >= common + WORTHWHILE) else { return };
         // Whatever happens, the old caches are gone.
         self.cached.clear();
-        (self.written, self.checkpoint, self.early, self.ahead) = (0, 0, 0, 0);
+        (self.written, self.checkpoint, self.early, self.ahead, self.skimmed) = (0, 0, 0, 0, 0);
+        self.model.set_skipped([0; 4]);
         let model = &self.model;
         let loaded = store.load(&f, |n| model.export_sizes(n, f.early), |i, data| model.import(i, data, f.early));
         if let Ok(mut tokens) = loaded {
@@ -251,6 +274,9 @@ impl Engine {
     /// Find the start of `text` in the caches or on disk, and forget what does not belong to it.
     fn resume(&mut self, text: &[u32]) -> usize {
         self.load_saved(text);
+        if self.skimmed > self.cached.iter().zip(text).take_while(|(a, b)| a == b).count() {
+            self.reset();
+        }
         let before = self.cached.len();
         let done = self.reuse_prefix(text);
         self.cached.truncate(done);
@@ -325,6 +351,23 @@ impl Engine {
         let mut done = self.resume(prompt);
         stats.cached_tokens = done;
         stats.ahead_tokens = std::mem::take(&mut self.ahead).min(done);
+        if params.skim
+            && prompt.len() - done >= skim::WORTHWHILE
+            && self.model.can_skim()
+        {
+            // It starts over: the late layers have to be read in one go.
+            self.reset();
+            stats.cached_tokens = 0;
+            stats.ahead_tokens = 0;
+            let Some(kept) = self.skim(prompt, penalty, &mut on_event)? else {
+                self.reset();
+                stats.stop = StopReason::Cancelled;
+                stats.prompt_seconds = start.elapsed().as_secs_f64();
+                return Ok(stats);
+            };
+            stats.skimmed_to = Some(kept);
+            done = prompt.len();
+        }
         while done < prompt.len() {
             let batch = &prompt[done..(done + MAX_BATCH).min(prompt.len())];
             let last = done + batch.len() == prompt.len();
@@ -368,6 +411,7 @@ impl Engine {
         let early = std::mem::take(&mut self.early);
         if let Some(store) = &mut self.saved
             && prompt.len() - run.stats.cached_tokens + run.stats.ahead_tokens >= WORTHWHILE
+            && self.skimmed == 0
             && !store.has(prompt)
         {
             let parts = self.model.export(prompt.len(), early > 0)?;
@@ -377,6 +421,88 @@ impl Engine {
         self.cached.pop();
         self.model.gpu.wait()?;
         Ok(run.stats)
+    }
+
+    /// Read a whole prompt, but only its important parts with most layers. Returns how many
+    /// tokens the last ones got, or `None` when cancelled.
+    fn skim(&mut self, prompt: &[u32], penalty: f32, on_event: &mut dyn FnMut(Event) -> bool) -> Result<Option<usize>> {
+        let width = self.model.cfg.hidden * 4;
+        let n = prompt.len();
+        let mut places: Vec<u32> = (0..n as u32).collect();
+        // What the sections so far have made of the tokens at `places`.
+        let mut residuals: Vec<u8> = vec![];
+        let mut skipped = [0; 4];
+        let sections = skim::STEPS.len() + 1;
+        for index in 0..sections {
+            skipped[index] = (n - places.len()) as u32;
+            let more = index + 1 < sections;
+            let mut out: Vec<u8> = Vec::with_capacity(if more { places.len() * width } else { 0 });
+            let mut waiting: VecDeque<(wgpu::Buffer, usize)> = VecDeque::new();
+            // The last batch picks, so the first one is the short one.
+            let short = places.len() % MAX_BATCH;
+            let mut done = 0;
+            while done < places.len() {
+                let size = if done == 0 && short > 0 { short } else { MAX_BATCH };
+                let range = done..done + size;
+                if index == 0 {
+                    let head = StateHead { past: done as u32, n: size as u32, penalty, ..Default::default() };
+                    self.model.write_state(head, &prompt[range.clone()]);
+                } else {
+                    let bytes = range.start * width..range.end * width;
+                    self.model.write_picked(done, &places[range.clone()], &residuals[bytes], penalty);
+                }
+                done = range.end;
+                let pass = Pass::Section { index, n: size, sample: !more && done == places.len() };
+                if !more {
+                    self.submit(pass);
+                    continue;
+                }
+                let gpu = &self.model.gpu;
+                let rb = if waiting.len() < IN_FLIGHT {
+                    gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("residuals"),
+                        size: (MAX_BATCH * width) as u64,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                } else {
+                    self.collect(&mut waiting, &mut out)?
+                };
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                self.model.record(&mut enc, pass);
+                enc.copy_buffer_to_buffer(self.model.residuals().raw(), 0, &rb, 0, (size * width) as u64);
+                enc.map_buffer_on_submit(&rb, wgpu::MapMode::Read, .., |_| {});
+                gpu.queue.submit([enc.finish()]);
+                waiting.push_back((rb, size * width));
+                // Nearly all of the time goes into the first section.
+                if index == 0 && !on_event(Event::Prompt { done, total: n }) {
+                    gpu.wait()?;
+                    return Ok(None);
+                }
+            }
+            if more {
+                while !waiting.is_empty() {
+                    self.collect(&mut waiting, &mut out)?;
+                }
+                let kept = self.model.pick(index, places.len(), places.len().min(MAX_BATCH))?;
+                residuals = kept.par_iter().flat_map_iter(|&i| &out[i as usize * width..][..width]).copied().collect();
+                places = kept.iter().map(|&i| places[i as usize]).collect();
+            }
+        }
+        self.cached = prompt.to_vec();
+        (self.written, self.skimmed) = (n, n);
+        self.model.set_skipped(skipped);
+        Ok(Some(places.len()))
+    }
+
+    /// Wait for the oldest batch of residuals and append it to `out`.
+    fn collect(&self, waiting: &mut VecDeque<(wgpu::Buffer, usize)>, out: &mut Vec<u8>) -> Result<wgpu::Buffer> {
+        let (rb, bytes) = waiting.pop_front().expect("a batch on its way");
+        let view = self.mapped(&rb)?;
+        out.extend_from_slice(&view[..bytes]);
+        drop(view);
+        rb.unmap();
+        Ok(rb)
     }
 
     /// Greedy decoding with several steps queued ahead. The GPU accepts tokens by itself.
@@ -453,15 +579,19 @@ impl Engine {
         rb
     }
 
-    fn finish_step(&self, rb: &wgpu::Buffer) -> Result<(StateHead, Vec<u32>, Vec<u32>)> {
-        // Steps finish in order: poll until this buffer is mapped.
-        let view = loop {
+    /// Steps finish in order: poll until this buffer is mapped.
+    fn mapped(&self, rb: &wgpu::Buffer) -> Result<wgpu::BufferView> {
+        loop {
             if let Ok(v) = rb.get_mapped_range(..) {
-                break v;
+                return Ok(v);
             }
             self.model.gpu.device.poll(wgpu::PollType::Poll)?;
             std::thread::sleep(std::time::Duration::from_micros(50));
-        };
+        }
+    }
+
+    fn finish_step(&self, rb: &wgpu::Buffer) -> Result<(StateHead, Vec<u32>, Vec<u32>)> {
+        let view = self.mapped(rb)?;
         let words: &[u32] = bytemuck::cast_slice(&view);
         let head = *bytemuck::from_bytes(bytemuck::cast_slice(&words[..8]));
         let out = words[8..8 + OUT_RING].to_vec();

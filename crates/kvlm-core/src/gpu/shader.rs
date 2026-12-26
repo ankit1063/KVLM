@@ -6,6 +6,9 @@ pub enum Kernel {
     /// Matrix products on the GPU's matrix units, and the step that prepares their input.
     MatMulUnits,
     Tiles,
+    /// The same in 8-bit integers, where every lane loads its own elements. See wide.rs.
+    MatMulLanes,
+    Retile,
     Embed,
     Norm,
     Capture,
@@ -49,6 +52,8 @@ pub fn source(kernel: Kernel, defs: &[(&str, u32)]) -> String {
         Kernel::MatMul => &[WEIGHTS, include_str!("wgsl/matmul.wgsl")],
         Kernel::MatMulUnits => &[WEIGHTS, include_str!("wgsl/matmul_units.wgsl")],
         Kernel::Tiles => &[include_str!("wgsl/tiles.wgsl")],
+        Kernel::MatMulLanes => &[WEIGHTS, include_str!("wgsl/matmul_lanes.wgsl")],
+        Kernel::Retile => &[include_str!("wgsl/retile.wgsl")],
         Kernel::Embed => &[WEIGHTS, include_str!("wgsl/embed.wgsl")],
         Kernel::Norm => &[QUANT, include_str!("wgsl/norm.wgsl")],
         Kernel::Capture => &[QUANT, include_str!("wgsl/capture.wgsl")],

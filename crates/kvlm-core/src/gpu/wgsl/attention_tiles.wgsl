@@ -12,7 +12,7 @@
 const PIECES: u32 = HD / 16u;
 const PER_GROUP: u32 = 256u / QUADS;
 
-struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u32, y_stride: u32, gate_offset: u32, pad: u32 }
+struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u32, y_stride: u32, gate_offset: u32, section: u32 }
 
 @group(0) @binding(0) var<uniform> p: Params;
 //#if QUERIES
@@ -36,15 +36,16 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 @group(0) @binding(2) var<storage, read_write> kc: array<u32>;
 @group(0) @binding(3) var<storage, read_write> vc: array<u32>;
 @group(0) @binding(4) var<storage, read_write> st: State;
+fn past() -> u32 { return cached(st.past, st.skipped[p.section], st.picked); }
 @group(0) @binding(6) var<storage, read_write> kt: array<vec4<f16>>;
 @group(0) @binding(7) var<storage, read_write> vt: array<vec4<f16>>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let near = st.past + 1u - min(st.past + 1u, p.window);
+    let near = past() + 1u - min(past() + 1u, p.window);
     let rel = wg.x * PER_GROUP + li / QUADS;
     let pos = near - near % 16u + rel;
-    if (pos >= st.past + st.n || li >= PER_GROUP * QUADS) { return; }
+    if (pos >= past() + st.n || li >= PER_GROUP * QUADS) { return; }
     let kv = wg.y;
     let quad = li % QUADS;
     let at = (pos % p.slots) * p.kv_heads + kv;

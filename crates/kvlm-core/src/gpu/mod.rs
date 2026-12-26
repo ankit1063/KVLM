@@ -4,6 +4,7 @@
 //! * [`weights`] re-packing of GGUF blocks into the kernels' interleaved layout
 //! * [`model`]   the target and drafter graphs, built once and replayed every step
 
+mod lanes;
 mod model;
 mod shader;
 mod weights;
@@ -69,6 +70,8 @@ pub struct Gpu {
     pub matrix_units: bool,
     /// Whether a whole workgroup can share one matrix. See wide.rs.
     pub wide_matrices: bool,
+    /// Whether all products use matmul_lanes.wgsl, and the weights are packed for it.
+    pub lanes: bool,
     pipelines: Mutex<HashMap<String, Arc<wgpu::ComputePipeline>>>,
     memory: Mutex<MemoryUse>,
 }
@@ -177,16 +180,20 @@ impl Gpu {
             None => pollster::block_on(adapter.request_device(&desc))
                 .with_context(|| format!("cannot open {}", info.name))?,
         };
-        Ok(Arc::new(Self {
+        let mut gpu = Self {
             device,
             queue,
             info,
             timestamps: have.contains(wanted),
             matrix_units,
             wide_matrices,
+            lanes: false,
             pipelines: Mutex::default(),
             memory: Mutex::default(),
-        }))
+        };
+        // `KVLM_LANES=0` switches it off, to compare.
+        gpu.lanes = wide_matrices && std::env::var("KVLM_LANES").as_deref() != Ok("0") && lanes::work(&gpu);
+        Ok(Arc::new(gpu))
     }
 
     pub fn memory(&self) -> MemoryUse {
@@ -235,8 +242,8 @@ impl Gpu {
             return p.clone();
         }
         let source = shader::source(kernel, defs);
-        if kernel == shader::Kernel::AttentionWide {
-            let p = Arc::new(self.wide_pipeline(&key, &source, defs));
+        if matches!(kernel, shader::Kernel::AttentionWide | shader::Kernel::MatMulLanes) {
+            let p = Arc::new(self.finished_pipeline(kernel, &key, &source, defs));
             self.pipelines.lock().unwrap().insert(key, p.clone());
             return p;
         }
@@ -268,19 +275,34 @@ impl Gpu {
         p
     }
 
-    /// Compile attention_wide.wgsl. wgpu cannot see into finished SPIR-V, so the layout is spelled out.
-    fn wide_pipeline(&self, key: &str, source: &str, defs: &[(&str, u32)]) -> wgpu::ComputePipeline {
+    /// Compile a kernel of wide.rs. wgpu cannot see into finished SPIR-V, so the layout is spelled out.
+    fn finished_pipeline(&self, kernel: shader::Kernel, key: &str, source: &str, defs: &[(&str, u32)]) -> wgpu::ComputePipeline {
         let get = |name: &str| defs.iter().find(|d| d.0 == name).map_or(0, |d| d.1);
-        let bindings = [0, 4, 5, 6, 7, 8];
-        let shape = wide::Shape { tokens: get("TOKENS"), span: get("SPAN"), values: get("HD") };
-        let words = wide::compile(source, &bindings, &shape).unwrap_or_else(|e| panic!("kernel {key} does not compile: {e}"));
-        // SAFETY: the code comes from `wide::compile` and stays inside its buffers.
+        let product = kernel == shader::Kernel::MatMulLanes;
+        let (bindings, read_only, lanes): (Vec<u32>, &[u32], u32) = if product {
+            let used = |b: &u32| match b {
+                6 => get("BITS") == 6,
+                7..=9 => get("HEAD") == 1,
+                10 => get("MINS") == 1,
+                _ => true,
+            };
+            ((0..=10).filter(used).collect(), &[1, 2, 6, 8, 10], 32 * get("PARTS"))
+        } else {
+            (vec![0, 4, 5, 6, 7, 8], &[], get("LANES"))
+        };
+        let words = if product {
+            wide::compile_product(source, &bindings)
+        } else {
+            wide::compile(source, &bindings, &wide::Shape { tokens: get("TOKENS"), span: get("SPAN"), values: get("HD") })
+        };
+        let words = words.unwrap_or_else(|e| panic!("kernel {key} does not compile: {e}"));
+        // SAFETY: the code comes from wide.rs and stays inside its buffers.
         let module = unsafe {
             self.device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 label: Some(key),
                 entry_points: vec![wgpu::PassthroughShaderEntryPoint {
                     name: "main".into(),
-                    workgroup_size: (get("LANES"), 1, 1),
+                    workgroup_size: (lanes, 1, 1),
                 }]
                 .into(),
                 spirv: Some(words.into()),
@@ -295,7 +317,7 @@ impl Gpu {
                 ty: wgpu::BindingType::Buffer {
                     ty: match binding {
                         0 => wgpu::BufferBindingType::Uniform,
-                        _ => wgpu::BufferBindingType::Storage { read_only: false },
+                        _ => wgpu::BufferBindingType::Storage { read_only: read_only.contains(&binding) },
                     },
                     has_dynamic_offset: false,
                     min_binding_size: None,

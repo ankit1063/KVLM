@@ -42,7 +42,7 @@ fn main() -> anyhow::Result<()> {
         ("story", "Write a short story about a fox who learns to sail.".into()),
     ];
     println!("{:<12}{:>7}{:>10}{:>10}{:>8}{:>8}  same text", "task", "tokens", "DFlash 2", "+ copies", "gain", "copied");
-    let greedy = |copy_drafts, speculation| GenParams { max_tokens: 500, speculation, sampling: SamplingParams::greedy(), ignore_eos: false, copy_drafts };
+    let greedy = |copy_drafts, speculation| GenParams { max_tokens: 500, speculation, sampling: SamplingParams::greedy(), skim: false, ignore_eos: false, copy_drafts };
     for (name, p) in &prompts {
         let ids = build_prompt(&e.tokenizer, &[Message::new(Role::User, p.as_str())], false)?;
         let mut best = [0f64; 2];

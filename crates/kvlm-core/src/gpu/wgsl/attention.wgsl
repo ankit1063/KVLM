@@ -9,10 +9,11 @@
 // Tiles and stretches start at multiples of their size, and masked positions add exactly zero.
 // So a token's sums do not depend on which other tokens are in the batch.
 
-struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u32, y_stride: u32, gate_offset: u32, pad: u32 }
+struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u32, y_stride: u32, gate_offset: u32, section: u32 }
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(4) var<storage, read_write> st: State;
+fn past() -> u32 { return cached(st.past, st.skipped[p.section], st.picked); }
 // For each stretch, token and head: COPIES sums of the weighted values, one for each share of the
 // tiles, then (peak, total, 0, 0) of each. For heads of 128 values that is two sets of 32 vec4.
 @group(0) @binding(8) var<storage, read_write> parts: array<vec4<f32>>;
@@ -40,9 +41,9 @@ fn stretch() -> u32 { return 0x40000000u; }
 // First and last + 1 position that token `t` may look at.
 fn visible(t: u32) -> vec2<u32> {
 //#if CAUSAL
-    let end = st.past + t + 1u;
+    let end = past() + t + 1u;
 //#else
-    let end = st.past + BLOCK;
+    let end = past() + BLOCK;
 //#endif
     return vec2<u32>(end - min(end, p.window), end);
 }

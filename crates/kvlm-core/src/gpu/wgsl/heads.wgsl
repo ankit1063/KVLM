@@ -1,7 +1,7 @@
 // Per-head RMS norm (with NORM) and rotary embedding for queries and keys, and the cache write.
 // y holds Q, K and V. Workgroup x = token, y = head index: queries first, then KV heads.
 
-struct Params { y_stride: u32, heads: u32, kv_heads: u32, slots: u32, k_offset: u32, v_offset: u32, rope: u32, pad: u32 }
+struct Params { y_stride: u32, heads: u32, kv_heads: u32, slots: u32, k_offset: u32, v_offset: u32, rope: u32, section: u32 }
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read_write> y: array<f32>;
@@ -63,11 +63,13 @@ fn encode(li: u32, cache_k: bool, at: u32) {
 @compute @workgroup_size(HALF)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let t = wg.x;
-    let pos = st.past + t;
+    // The place in the text, for the rotary embedding, and in the cache.
+    let pos = select(st.past + t, st.tokens[t], st.picked == 1u);
+    let slot = cached(st.past, st.skipped[p.section], st.picked) + t;
     let is_q = wg.y < p.heads;
     let kv = wg.y - p.heads;
     let src = t * p.y_stride + select(p.k_offset + kv * HD, wg.y * HD, is_q);
-    let entry = ((pos % p.slots) * p.kv_heads + kv);
+    let entry = ((slot % p.slots) * p.kv_heads + kv);
 
     var a = y[src + li];
     var b = y[src + li + HALF];

@@ -12,10 +12,11 @@
 //
 // Constants from Rust: TOKENS, SPAN, LANES, HD (values per head), SCALE (1 / sqrt(HD)).
 
-struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u32, y_stride: u32, gate_offset: u32, pad: u32 }
+struct Params { heads: u32, kv_heads: u32, slots: u32, window: u32, x_stride: u32, y_stride: u32, gate_offset: u32, section: u32 }
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(4) var<storage, read_write> st: State;
+fn past() -> u32 { return cached(st.past, st.skipped[p.section], st.picked); }
 @group(0) @binding(5) var<storage, read_write> qt: array<f16>; // [token][head][column]
 @group(0) @binding(6) var<storage, read_write> kt: array<f16>; // [position][kv head][column]
 @group(0) @binding(7) var<storage, read_write> vt: array<f16>;
@@ -30,13 +31,13 @@ const UNUSED: u32 = max(OTHERS * (HD + 2u), 1u);
 
 // The first position of the first tile. Has to agree with attention_tiles.wgsl.
 fn origin() -> u32 {
-    let near = st.past + 1u - min(st.past + 1u, p.window);
+    let near = past() + 1u - min(past() + 1u, p.window);
     return near - near % 16u;
 }
 
 // The score of a token (row) and a position (column), if the token may see it.
 fn score(row: u32, column: u32, v: f32, token: u32, position: u32) -> f32 {
-    let to = st.past + token + row + 1u;
+    let to = past() + token + row + 1u;
     let since = to - min(to, p.window);
     let pos = position + column;
     return select(NONE, v * SCALE, pos >= since && pos < to);
@@ -77,7 +78,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
     start((token * p.heads + head) * HD, p.heads * HD);
     let start_at = origin();
-    let count = st.past + min(token + TOKENS, st.n) - start_at;
+    let count = past() + min(token + TOKENS, st.n) - start_at;
     for (var i = 0u; i < count; i += SPAN) {
         walk((i * p.kv_heads + kv) * HD, p.kv_heads * HD, token, start_at + i);
     }

@@ -4,9 +4,9 @@
 //! compiled as usual, and [`compile`] then puts matrix instructions into its placeholders.
 
 #[cfg(target_vendor = "apple")]
-pub use apple::{compile, open};
+pub use apple::{compile, compile_product, open};
 #[cfg(not(target_vendor = "apple"))]
-pub use vulkan::{compile, open};
+pub use vulkan::{compile, compile_product, open};
 
 /// The sizes in attention_wide.wgsl: tokens and positions at a time, and values per head.
 pub struct Shape {
@@ -25,6 +25,9 @@ mod apple {
         None
     }
     pub fn compile(_: &str, _: &[u32], _: &super::Shape) -> Result<Vec<u32>, String> {
+        Err("only for Vulkan".into())
+    }
+    pub fn compile_product(_: &str, _: &[u32]) -> Result<Vec<u32>, String> {
         Err("only for Vulkan".into())
     }
 }
@@ -98,6 +101,15 @@ mod vulkan {
     /// Compile attention_wide.wgsl to SPIR-V, with its matrix instructions. `bindings` are the binding
     /// numbers in use, in order: wgpu numbers them without gaps.
     pub fn compile(source: &str, bindings: &[u32], shape: &Shape) -> Result<Vec<u32>, String> {
+        splice(&translate(source, bindings)?, shape)
+    }
+
+    /// The same for matmul_lanes.wgsl.
+    pub fn compile_product(source: &str, bindings: &[u32]) -> Result<Vec<u32>, String> {
+        splice_product(&translate(source, bindings)?)
+    }
+
+    fn translate(source: &str, bindings: &[u32]) -> Result<Vec<u32>, String> {
         use naga::{back::spv, proc::BoundsCheckPolicy, valid};
         let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
         let info = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all())
@@ -135,8 +147,7 @@ mod vulkan {
             emit_int_div_checks: false,
             ..Default::default()
         };
-        let words = spv::write_vec(&module, &info, &options, None).map_err(|e| e.to_string())?;
-        splice(&words, shape)
+        spv::write_vec(&module, &info, &options, None).map_err(|e| e.to_string())
     }
 
     /// Opcodes, from the SPIR-V specification, SPV_KHR_cooperative_matrix,
@@ -161,8 +172,13 @@ mod vulkan {
         pub const LOAD: u32 = 61;
         pub const STORE: u32 = 62;
         pub const ACCESS_CHAIN: u32 = 65;
+        pub const CONSTRUCT: u32 = 80;
+        pub const EXTRACT: u32 = 81;
+        pub const INSERT: u32 = 82;
+        pub const NARROW: u32 = 113;
         pub const FLOAT_CONVERT: u32 = 115;
         pub const MULTIPLY: u32 = 133;
+        pub const SHIFT_RIGHT: u32 = 194;
         pub const LABEL: u32 = 248;
         pub const TYPE_MATRIX: u32 = 4456;
         pub const MULTIPLY_ADD: u32 = 4459;
@@ -207,8 +223,8 @@ mod vulkan {
             .collect()
     }
 
-    fn splice(words: &[u32], shape: &Shape) -> Result<Vec<u32>, String> {
-        // Instructions as (opcode, operands).
+    /// The instructions of a module as (opcode, operands).
+    fn instructions(words: &[u32]) -> Vec<(u32, &[u32])> {
         let mut code = vec![];
         let mut rest = &words[5..];
         while let Some(&first) = rest.first() {
@@ -216,6 +232,99 @@ mod vulkan {
             code.push((first & 0xffff, &this[1..]));
             rest = next;
         }
+        code
+    }
+
+    /// Put a product of 8-bit integers in place of the calls of `product` in matmul_lanes.wgsl.
+    ///
+    /// The lanes build the two matrices element by element from registers. The driver turns this
+    /// into nothing if the bytes come out of their words by shifts. With a bitcast to four bytes, or
+    /// through a variable, it takes twice as long as the product itself.
+    fn splice_product(words: &[u32]) -> Result<Vec<u32>, String> {
+        let code = instructions(words);
+        let kind = |op: u32, operands: &[u32]| {
+            let found = code.iter().find(|(o, w)| *o == op && w[1..] == *operands);
+            found.map(|(_, w)| w[0]).ok_or(format!("type {op} {operands:?} is not in the module"))
+        };
+        let name = text("product");
+        let product = code.iter().find(|(o, w)| *o == op::NAME && w[1..] == name[..]);
+        let product = product.ok_or("no product in the module")?.1[0];
+        let (uint, int) = (kind(op::TYPE_INT, &[32, 0])?, kind(op::TYPE_INT, &[32, 1])?);
+        let mut ids = words[3];
+        let mut id = || {
+            ids += 1;
+            ids - 1
+        };
+        let mut types = vec![];
+        let mut number = |v: u32| {
+            let c = id();
+            put(&mut types, op::CONSTANT, &[uint, c, v]);
+            c
+        };
+        let [zero, one, two, subgroup, eight, sixteen, wide] = [0, 1, 2, 3, 8, 16, 32].map(&mut number);
+        let shifts = [zero, eight, sixteen, number(24)];
+        let byte = id();
+        put(&mut types, op::TYPE_INT, &[byte, 8, 0]);
+        // A matrix type, and its zeros.
+        let mut matrix = |scalar, rows, columns, purpose| {
+            let (t, zeros) = (id(), id());
+            put(&mut types, op::TYPE_MATRIX, &[t, scalar, subgroup, rows, columns, purpose]);
+            put(&mut types, op::CONSTANT_NULL, &[t, zeros]);
+            (t, zeros)
+        };
+        let weights = matrix(byte, sixteen, wide, zero);
+        let inputs = matrix(byte, wide, eight, one);
+        let (sums, no_sums) = matrix(int, sixteen, eight, two);
+
+        let mut out = words[..5].to_vec();
+        let (mut started, mut declared) = (false, false);
+        for &(o, w) in &code {
+            if o != op::CAPABILITY && !started {
+                started = true;
+                // CooperativeMatrixKHR, VulkanMemoryModel, which it needs, and Int8.
+                for c in [6022, 5345, 39] {
+                    put(&mut out, op::CAPABILITY, &[c]);
+                }
+                put(&mut out, op::EXTENSION, &text("SPV_KHR_cooperative_matrix"));
+                put(&mut out, op::EXTENSION, &text("SPV_KHR_vulkan_memory_model"));
+            }
+            if o == op::MEMORY_MODEL {
+                put(&mut out, o, &[0, 3]); // Logical, Vulkan
+                continue;
+            }
+            if o == op::FUNCTION && !declared {
+                declared = true;
+                out.extend(&types);
+            }
+            if o != op::FUNCTION_CALL || w[2] != product {
+                put(&mut out, o, w);
+                continue;
+            }
+            let mut fill = |(t, zeros): (u32, u32), vector: u32, words: u32| {
+                let mut m = zeros;
+                for k in 0..words {
+                    let word = instruction(&mut out, &mut id, op::EXTRACT, uint, &[vector, k]);
+                    for (j, shift) in shifts.iter().enumerate() {
+                        let moved = instruction(&mut out, &mut id, op::SHIFT_RIGHT, uint, &[word, *shift]);
+                        let element = instruction(&mut out, &mut id, op::NARROW, byte, &[moved]);
+                        m = instruction(&mut out, &mut id, op::INSERT, t, &[element, m, k * 4 + j as u32]);
+                    }
+                }
+                m
+            };
+            let a = fill(weights, w[3], 4);
+            let b = fill(inputs, w[4], 2);
+            const SIGNED: u32 = 15; // Both factors, the sums and the result.
+            let r = instruction(&mut out, &mut id, op::MULTIPLY_ADD, sums, &[a, b, no_sums, SIGNED]);
+            let mine = [0, 1, 2, 3].map(|k| instruction(&mut out, &mut id, op::EXTRACT, int, &[r, k]));
+            put(&mut out, op::CONSTRUCT, &[&w[..2], &mine].concat());
+        }
+        out[3] = ids;
+        Ok(out)
+    }
+
+    fn splice(words: &[u32], shape: &Shape) -> Result<Vec<u32>, String> {
+        let code = instructions(words);
         let named = |name: &str| {
             let name = text(name);
             let found = code

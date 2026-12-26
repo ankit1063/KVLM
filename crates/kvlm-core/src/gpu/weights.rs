@@ -54,10 +54,17 @@ pub struct Layout {
     pub bits: u32,
     /// Codes count up from a minimum instead of around zero.
     pub mins: bool,
+    /// Packed for matmul_lanes.wgsl.
+    pub laned: bool,
 }
 
 impl Layout {
-    fn of(t: DType) -> Self {
+    /// The constants of weights.wgsl.
+    pub fn defs(self) -> [(&'static str, u32); 3] {
+        [("BITS", self.bits), ("MINS", self.mins as u32), ("LANED", self.laned as u32)]
+    }
+
+    fn of(t: DType, laned: bool) -> Self {
         let (bits, mins) = match t {
             DType::Q4_0 => (4, false),
             DType::Q4K => (4, true),
@@ -65,7 +72,7 @@ impl Layout {
             DType::Q5K => (6, true),
             DType::Q8_0 | DType::F16 | DType::BF16 | DType::F32 => (8, false),
         };
-        Self { bits, mins }
+        Self { bits, mins, laned }
     }
 }
 
@@ -114,9 +121,9 @@ pub fn stack_ordered(
         out.starts.push(out.rows + rows.len() as u32);
         rows.extend((0..t.rows).map(|r| Some((t.dtype, &data[order(i, r) * stride..][..stride]))));
         rows.resize(rows.len().next_multiple_of(LANES), None);
-        let layout = Layout::of(t.dtype);
+        let layout = Layout::of(t.dtype, gpu.lanes);
         let next = names.get(i + 1).map(|n| g.tensor(n)).transpose()?;
-        if next.is_none_or(|(n, _)| Layout::of(n.dtype) != layout) {
+        if next.is_none_or(|(n, _)| Layout::of(n.dtype, gpu.lanes) != layout) {
             rows.resize(rows.len().next_multiple_of(LANES * MAX_SHARED), None);
             let start = out.rows;
             out.rows += rows.len() as u32;
@@ -139,8 +146,57 @@ fn split_codes(c: &[u8], codes: &mut [u8], high: &mut [u8]) {
     }
 }
 
+// The next four functions regroup a block of 32 rows and 32 columns, which has one row after the
+// other, for matmul_lanes.wgsl. Lane 4 * g + l gets four weights each of the rows g, g + 8, g + 16
+// and g + 24, from the columns 4 * l on and from 16 + 4 * l on.
+
+/// Every lane's pieces as (lane, which of its eight, row, whether from the later columns, l).
+fn pieces() -> impl Iterator<Item = (usize, usize, usize, usize, usize)> {
+    (0..LANES * 8).map(|i| {
+        let (lane, piece) = (i / 8, i % 8);
+        (lane, piece, lane / 4 + piece / 2 * 8, piece % 2, lane % 4)
+    })
+}
+
+/// Nibbles: the earlier columns are the low ones of a byte, before and after.
+fn deal_nibbles(block: &mut [u8]) {
+    let old = block.to_vec();
+    for (lane, piece, row, later, l) in pieces().filter(|p| p.3 == 0) {
+        block[lane * 16 + piece / 2 * 4..][..4].copy_from_slice(&old[row * 16 + later * 8 + l * 4..][..4]);
+    }
+}
+
+fn deal_bytes(block: &mut [u8]) {
+    let old = block.to_vec();
+    for (lane, piece, row, later, l) in pieces() {
+        block[lane * 32 + piece * 4..][..4].copy_from_slice(&old[row * 32 + later * 16 + l * 4..][..4]);
+    }
+}
+
+/// Two bits per weight. Before: byte j of a word has columns j, j + 4, j + 8 and j + 12. After: byte
+/// j has weight j of four pieces.
+fn deal_high_bits(block: &mut [u8]) {
+    let old = block.to_vec();
+    block.fill(0);
+    for (lane, piece, row, later, l) in pieces() {
+        for j in 0..4 {
+            let two = old[row * 8 + later * 4 + j] >> (2 * l) & 3;
+            block[lane * 8 + piece / 4 * 4 + j] |= two << (2 * (piece % 4));
+        }
+    }
+}
+
+/// Two bytes per row: next to each other for rows g and g + 8.
+fn deal_scales(block: &mut [u8]) {
+    let old = block.to_vec();
+    for row in 0..LANES {
+        let to = (row & 16) + (row & 7) * 2 + (row >> 3 & 1);
+        block[to * 2..][..2].copy_from_slice(&old[row * 2..][..2]);
+    }
+}
+
 fn pack(gpu: &Arc<Gpu>, kind: MemKind, name: &str, layout: Layout, blocks: usize, rows: &[Row]) -> Matrix {
-    let Layout { bits, mins } = layout;
+    let Layout { bits, mins, laned } = layout;
     // Bytes per block, and per 8 blocks for `wide`.
     let code_size = if bits == 8 { 32 } else { 16 };
     let high_size = if bits == 6 { 8 } else { 0 };
@@ -219,6 +275,15 @@ fn pack(gpu: &Arc<Gpu>, kind: MemKind, name: &str, layout: Layout, blocks: usize
                             }
                         }
                     }
+                }
+            }
+            if laned {
+                for block in codes.chunks_exact_mut(LANES * code_size) {
+                    if bits == 8 { deal_bytes(block) } else { deal_nibbles(block) }
+                }
+                high.chunks_exact_mut((LANES * high_size).max(1)).filter(|_| bits == 6).for_each(deal_high_bits);
+                if scale_size == 2 {
+                    scales.chunks_exact_mut(LANES * 2).for_each(deal_scales);
                 }
             }
         });

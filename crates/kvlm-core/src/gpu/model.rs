@@ -7,9 +7,10 @@
 use super::shader::Kernel;
 use super::weights::{self, Matrix, Stack};
 use super::{Buf, Gpu, MemKind};
+use crate::skim;
 use crate::config::{Activation, DraftConfig, LayerKind, ModelConfig, rope_freqs};
 use crate::gguf::Gguf;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
 /// Largest number of tokens in one prefill batch.
@@ -35,7 +36,7 @@ const GROWTH: usize = 4096;
 /// Bytes sent to the GPU at a time while caches are loaded from disk.
 const UPLOAD: usize = 32 << 20;
 /// Memory that has to stay free next to the caches, for data on its way to and from the GPU.
-const SPARE: u64 = 160 << 20;
+const SPARE: u64 = 224 << 20;
 /// attention_units.wgsl handles as many heads at a time as have weights of this many bytes in
 /// all, so that they stay in the GPU's cache between its passes, but at least
 /// `LEAST_HEADS`, or most of the GPU would be idle.
@@ -96,7 +97,7 @@ pub struct StateHead {
     pub penalty: f32,
     pub copied: u32,
     pub copy_failed: u32,
-    pub pad: u32,
+    pub picked: u32,
 }
 
 /// How many workgroups an op needs for a batch of `t` tokens.
@@ -104,6 +105,8 @@ pub struct StateHead {
 enum Dims {
     /// `(groups, ceil(t / tile))`
     Groups(u32),
+    /// `(ceil(t / tile), groups)`
+    Across(u32),
     /// `(t, n)`
     TokensBy(u32),
     /// `(n, t)`
@@ -247,6 +250,7 @@ impl Op {
         let v = self.shapes.iter().find(|v| t <= v.max_batch).expect("the last shape takes any batch");
         let (x, y) = match self.dims {
             Dims::Groups(g) => (g.div_ceil(v.shared), t.div_ceil(v.tile)),
+            Dims::Across(g) => (t.div_ceil(v.tile), g),
             Dims::TokensBy(n) => (t, n),
             Dims::ByTokens(n) => (n, t),
             Dims::Fixed(n) => (n, 1),
@@ -284,8 +288,10 @@ struct Scratch {
     /// Quantised input of the next matrix product, and its block scales.
     xq: Buf,
     xs: Buf,
-    /// The same input as half-float tiles, for the matrix units.
+    /// The same input regrouped for the matrix units: as half-float tiles, or by lanes with the scales
+    /// in a buffer of their own.
     tiles: Buf,
+    tile_scales: Buf,
     q: Buf,
     logits: Buf,
     best: Buf,
@@ -375,6 +381,9 @@ struct Graph {
     /// How much of `target` a prompt batch needs when nothing is predicted from it: up to the last
     /// write to a cache.
     lasting: usize,
+    /// Where the later sections start in `target`, and the op that prepares their input again
+    /// from the residual.
+    sections: Vec<(usize, Op)>,
     /// Indices in `target` before which a layer input is captured for the drafter.
     captures: Vec<(usize, Op)>,
     /// Final norm, head and acceptance for one output row, and for a whole drafted block.
@@ -414,6 +423,8 @@ pub struct GpuModel {
     pub copying: bool,
     /// What `plan` holds.
     planned: std::sync::Mutex<Vec<[u32; 3]>>,
+    /// Tokens of a skimmed prompt that the layers of each section never saw.
+    skipped: [u32; 4],
 }
 
 /// Which parts of a step to record.
@@ -421,6 +432,8 @@ pub struct GpuModel {
 pub enum Pass {
     /// Process `n` prompt tokens. `sample` also produces a prediction for the last one.
     Prompt { n: usize, sample: bool },
+    /// Only one section of the layers. See skim.rs.
+    Section { index: usize, n: usize, sample: bool },
     /// One plain decode step.
     Decode,
     /// Draft a block, verify it with the target and commit what matches.
@@ -539,7 +552,11 @@ impl GpuModel {
             y: sc("product", b * y_width * 4),
             xq: sc("activations", b * x_blocks * 32),
             xs: sc("activation scales", b * x_blocks * 4),
-            tiles: sc("activation tiles", if gpu.matrix_units { b * most_blocks * 64 } else { 0 }),
+            tiles: sc(
+                "activation tiles",
+                b * most_blocks * if gpu.lanes { 32 } else if gpu.matrix_units { 64 } else { 0 },
+            ),
+            tile_scales: sc("tile scales", if gpu.lanes { b * most_blocks * 8 } else { 0 }),
             q: sc("queries", b * q_width.max(h) * 4),
             logits: sc("logits", rows * vocab * 4),
             best: sc("group maxima", rows * vocab / 32 * 8),
@@ -580,6 +597,7 @@ impl GpuModel {
             ts: None,
             copying: true,
             planned: Default::default(),
+            skipped: [0; 4],
         };
         m.reserve(2048)?;
         Ok(m)
@@ -637,7 +655,6 @@ impl GpuModel {
             self.capacity = cap;
             self.reach = tokens;
         }
-        // After a failure some caches have more room than the others, which does no harm.
         self.build();
         grown
     }
@@ -669,6 +686,25 @@ impl GpuModel {
         let kvh = self.cfg.attn.kv_heads;
         // The window plus one full batch.
         let sliding_slots = self.cfg.sliding_window + MAX_BATCH;
+        // Ask for all of it first, so that a failure changes nothing.
+        let size = |slots: usize, kv_heads: usize| (slots * kv_heads * (k_words + v_words) * 4) as u64;
+        let caches = self.caches.iter().filter_map(|c| c.as_ref().ok()).chain(&self.draft_caches);
+        let old: u64 = caches.map(|c| c.k.size() + c.v.size()).sum::<u64>() + 2 * self.s.key_tiles.size();
+        let new = |kind: LayerKind| match kind {
+            LayerKind::Full => size(slots, kvh),
+            LayerKind::Sliding => size(sliding_slots, kvh),
+            LayerKind::Conv => 0,
+        };
+        let mut need = self.layers.iter().map(|l| new(l.kind)).sum::<u64>() + size(slots, kvh) + SPARE;
+        need += self.draft.as_ref().map_or(0, |d| d.cfg.layers as u64 * size(slots, d.cfg.attn.kv_heads));
+        need += if gpu.wide_matrices { (cap.max(sliding_slots) * kvh * d * 4) as u64 } else { 0 };
+        gpu.fitting(|| {
+            const PART: u64 = 256 << 20;
+            let more = need.saturating_sub(old);
+            let part = |at| gpu.storage(MemKind::Scratch, "test", PART.min(more - at));
+            (0..more).step_by(PART as usize).map(part).collect::<Vec<_>>()
+        })?;
+        gpu.wait()?;
         let conv = || {
             gpu.storage(MemKind::ConvState, "conv ring", (CONV_SLOTS * self.cfg.hidden * 4) as u64)
         };
@@ -693,10 +729,13 @@ impl GpuModel {
             let tiled = longest + 16 + SPAN;
             let bytes = (tiled * kvh * d * 2) as u64;
             if bytes > self.s.key_tiles.size() {
-                [self.s.key_tiles, self.s.value_tiles] = gpu.fitting(|| {
-                    ["key tiles", "value tiles"].map(|name| gpu.storage(MemKind::Scratch, name, bytes))
-                })?;
-                gpu.wait()?;
+                // The old ones go first, as nothing in them is needed any more.
+                for bytes in [16, bytes] {
+                    gpu.wait()?;
+                    [self.s.key_tiles, self.s.value_tiles] = gpu.fitting(|| {
+                        ["key tiles", "value tiles"].map(|name| gpu.storage(MemKind::Scratch, name, bytes))
+                    })?;
+                }
             }
             if !gpu.wide_matrices {
                 let least = weight_bytes(MAX_BATCH as u32, tiled as u32) * LEAST_HEADS as u64;
@@ -719,9 +758,6 @@ impl GpuModel {
                 replace(c, d.cfg.attn.kv_heads)?;
             }
         }
-        // Only a test: it is freed at once.
-        gpu.fitting(|| gpu.storage(MemKind::Scratch, "spare", SPARE))?;
-        gpu.wait()?;
         Ok(())
     }
 
@@ -784,7 +820,7 @@ impl GpuModel {
     ) -> Op {
         let n = groups.len() as u32;
         let params = [m.blocks, y_offset, x_stride, y_stride, groups.start, 0, 0, 0];
-        let layout = [("BITS", m.layout.bits), ("MINS", m.layout.mins as u32)];
+        let layout = m.layout.defs();
         let weights = m.buffers();
         let mut bufs = [&weights[..], &[(3, x.0), (4, x.1), (5, y)]].concat();
         if let Some(seen) = head {
@@ -795,6 +831,40 @@ impl GpuModel {
             let defs = [&shape[..], &layout].concat();
             Shape { max_batch, tile, shared, stage: self.stage(Kernel::MatMul, &defs, &params, &bufs), before: None }
         };
+        if m.layout.laned {
+            let blocks = ("BLOCKS", m.blocks);
+            // As below, small matrices are split to fill the GPU, and up to TILE tokens alike.
+            let small = n < 128 && head.is_none();
+            let parts = if small { 8 } else { 1 };
+            // With many tokens there is enough to do. Six bits take two products, which gain more.
+            let parts_many = if small && (n < 64 || m.layout.bits == 6) { 4 } else { 1 };
+            let make = |max_batch: u32, tiles: u32, parts: u32| {
+                let packed = max_batch > TILE;
+                let shape = [
+                    ("TT", tiles),
+                    ("PARTS", parts),
+                    ("PACKED", packed as u32),
+                    ("ONE", (max_batch == 1) as u32),
+                    ("HEAD", head.is_some() as u32),
+                    blocks,
+                ];
+                let mut bufs = bufs.clone();
+                let before = packed.then(|| {
+                    let regrouped = [(3, &self.s.tiles), (4, &self.s.tile_scales)];
+                    bufs.retain(|b| b.0 != 3 && b.0 != 4);
+                    bufs.extend(regrouped);
+                    let from = [&[(1, x.0), (2, x.1)][..], &regrouped].concat();
+                    (self.stage(Kernel::Retile, &[blocks], &[x_stride, 0, 0, 0], &from), m.blocks.div_ceil(64))
+                });
+                let stage = self.stage(Kernel::MatMulLanes, &[&shape[..], &layout].concat(), &params, &bufs);
+                Shape { max_batch, tile: tiles * 8, shared: 1, stage, before }
+            };
+            let mut shapes = vec![make(1, 1, parts), make(8, 1, parts), make(TILE, 2, parts)];
+            if head.is_none() {
+                shapes.extend([make(32, 4, parts_many), make(u32::MAX, 8, parts_many)]);
+            }
+            return Op { label, dims: Dims::Across(n), shapes, scan: None };
+        }
         // Matrices with few rows need their columns split further to fill the GPU.
         let parts = if n >= 256 { 2 } else { 8 };
         // The first two shapes share `parts`, because it fixes the summation order and with it
@@ -883,6 +953,7 @@ impl GpuModel {
         (y_stride, k, v): (u32, u32, u32),
         rope: u32,
         eps: f32,
+        section: u32,
     ) -> Op {
         let s = &self.s;
         let mut bufs = vec![(1, &s.y), (3, &s.rope), (4, &s.state), (5, &s.q), (6, &c.k), (7, &c.v)];
@@ -897,7 +968,7 @@ impl GpuModel {
             shapes: single(self.stage(
                 Kernel::Heads,
                 &[&self.kv_defs()[..], &defs].concat(),
-                &[y_stride, heads, kv_heads, c.slots as u32, k, v, rope, 0],
+                &[y_stride, heads, kv_heads, c.slots as u32, k, v, rope, section],
                 &bufs,
             )),
         }
@@ -910,7 +981,7 @@ impl GpuModel {
         [("K_BITS", k), ("V_BITS", v), ("HD", d), ("STAGES", d.trailing_zeros())]
     }
 
-    fn attention(&self, c: &Cache, heads: u32, kv_heads: u32, window: u32, gate: Option<(u32, u32)>, block: u32) -> Op {
+    fn attention(&self, c: &Cache, heads: u32, kv_heads: u32, window: u32, gate: Option<(u32, u32)>, block: u32, section: u32) -> Op {
         let s = &self.s;
         let (y_stride, gate_offset) = gate.unwrap_or_default();
         let kv = self.kv_defs();
@@ -940,12 +1011,12 @@ impl GpuModel {
                     ],
                 ]
                 .concat(),
-                &[heads, kv_heads, c.slots as u32, window, heads * d / 32, y_stride, gate_offset, 0],
+                &[heads, kv_heads, c.slots as u32, window, heads * d / 32, y_stride, gate_offset, section],
                 &bufs,
             )
         };
         let units = (self.gpu.matrix_units && block == 0).then(|| {
-            let params = [heads, kv_heads, c.slots as u32, window, 0, 0, 0, 0];
+            let params = [heads, kv_heads, c.slots as u32, window, 0, 0, 0, section];
             let (queries, keys, values) = ((5, &s.query_tiles), (6, &s.key_tiles), (7, &s.value_tiles));
             let score_tiles = (512 / d).clamp(2, 8);
             let pass = |first: u32, step: u32, bufs: &[(u32, &Buf)]| {
@@ -1029,18 +1100,22 @@ impl GpuModel {
             shapes: single(self.stage(
                 Kernel::Embed,
                 &[
-                    ("DRAFT", draft.is_some() as u32),
-                    ("BITS", self.embed.layout.bits),
-                    ("MINS", self.embed.layout.mins as u32),
-                    ("EMBED_SCALE_F", c.embed_scale.to_bits()),
-                ],
+                    &[("DRAFT", draft.is_some() as u32), ("EMBED_SCALE_F", c.embed_scale.to_bits())][..],
+                    &self.embed.layout.defs(),
+                ]
+                .concat(),
                 &[self.embed.blocks, draft.unwrap_or(0), 0, 0],
                 &[&self.embed.buffers()[..], &[(4, &s.state), (5, &s.h)]].concat(),
             )),
         };
+        let starts = self.sections();
         g.target.push(embed(None));
         g.target.push(self.norm(None, &s.h, &self.layers[0].attn_norm, None, c.norm_eps));
         for (il, l) in self.layers.iter().enumerate() {
+            if starts.contains(&il) {
+                g.sections.push((g.target.len(), self.norm(None, &s.h, &l.attn_norm, None, c.norm_eps)));
+            }
+            let section = g.sections.len() as u32;
             let y_stride = l.input.rows;
             let mut out_stride = hb;
             g.target.extend(self.products("in proj", &l.input, x, hb));
@@ -1065,11 +1140,11 @@ impl GpuModel {
                     let full = l.kind == LayerKind::Full;
                     let window = if full { u32::MAX } else { c.sliding_window as u32 };
                     let at = (y_stride, l.input.starts[1], l.input.starts[2]);
-                    g.target.push(self.heads(cache, l.extra.as_ref(), h, kvh, at, !full as u32, c.norm_eps));
+                    g.target.push(self.heads(cache, l.extra.as_ref(), h, kvh, at, !full as u32, c.norm_eps, section));
                     g.lasting = g.target.len();
                     let gate = l.input.starts.get(3).map(|&gate| (y_stride, gate));
                     out_stride = h * c.attn.head_dim as u32 / 32;
-                    g.target.push(self.attention(cache, h, kvh, window, gate, 0));
+                    g.target.push(self.attention(cache, h, kvh, window, gate, 0, section));
                 }
             }
             g.target.extend(self.products("out proj", &l.output, x, out_stride));
@@ -1182,7 +1257,7 @@ impl GpuModel {
             for (l, cache) in d.layers.iter().zip(&self.draft_caches) {
                 let kv_groups = h * 4..(h + 2 * kvh) * 4;
                 g.inject.push(self.matmul("draft kv", &l.qkv, kv_groups, x, hb, &s.y, None));
-                g.inject.push(self.heads(cache, Some(&l.qk_norm), 0, kvh, (2 * kvh * 128, 0, kvh * 128), 2, eps));
+                g.inject.push(self.heads(cache, Some(&l.qk_norm), 0, kvh, (2 * kvh * 128, 0, kvh * 128), 2, eps, 0));
             }
 
             // The block itself.
@@ -1212,8 +1287,8 @@ impl GpuModel {
                 g.draft.push(conv(0, &l.attn_base, None));
                 g.draft.push(self.matmul("draft qkv", &l.qkv, all(&l.qkv), x, hb, &s.y, None));
                 let at = (l.qkv.groups * 32, h * 128, (h + kvh) * 128);
-                g.draft.push(self.heads(cache, Some(&l.qk_norm), h, kvh, at, 2, eps));
-                g.draft.push(self.attention(cache, h, kvh, u32::MAX, None, block));
+                g.draft.push(self.heads(cache, Some(&l.qk_norm), h, kvh, at, 2, eps, 0));
+                g.draft.push(self.attention(cache, h, kvh, u32::MAX, None, block, 0));
                 g.draft.push(self.matmul("draft out", &l.output, all(&l.output), x, hb, &s.y, None));
                 g.draft.push(conv(1, &l.attn_base, Some(&l.ffn_norm)));
                 g.draft.push(dynamic(&l.ffn_conv));
@@ -1282,6 +1357,18 @@ impl GpuModel {
                 // Overwrites x and y, so it has to come after the final norm has read them.
                 add(&mut seq, &g.inject, n);
                 if sample {
+                    add(&mut seq, &g.sample_topk, 1);
+                }
+            }
+            Pass::Section { index, n, sample } => {
+                let start = index.checked_sub(1).map_or(0, |i| {
+                    seq.push((&g.sections[i].1, n as u32));
+                    g.sections[i].0
+                });
+                let end = g.sections.get(index).map_or(if sample { g.target.len() } else { g.lasting }, |s| s.0);
+                add(&mut seq, &g.target[start..end], n as u32);
+                if sample {
+                    add(&mut seq, &g.head_one, 1);
                     add(&mut seq, &g.sample_topk, 1);
                 }
             }
@@ -1381,6 +1468,60 @@ impl GpuModel {
         q.write_buffer(self.s.state.raw(), 0, bytemuck::bytes_of(&head));
         q.write_buffer(self.s.state.raw(), 32, bytemuck::cast_slice(tokens));
         self.write_history(head.past as usize, tokens);
+    }
+
+    /// Set a batch of picked tokens, given by their places in the text, after `past` others, and
+    /// their residuals.
+    pub(crate) fn write_picked(&self, past: usize, places: &[u32], residuals: &[u8], penalty: f32) {
+        assert!(places.len() <= MAX_BATCH);
+        let head = StateHead { past: past as u32, n: places.len() as u32, penalty, picked: 1, ..Default::default() };
+        let q = &self.gpu.queue;
+        q.write_buffer(self.s.state.raw(), 0, bytemuck::bytes_of(&head));
+        q.write_buffer(self.s.state.raw(), 32, bytemuck::cast_slice(places));
+        q.write_buffer(self.s.h.raw(), 0, residuals);
+    }
+
+    /// Note how many tokens of the text the layers of every section never saw.
+    pub(crate) fn set_skipped(&mut self, skipped: [u32; 4]) {
+        if self.skipped != skipped {
+            self.skipped = skipped;
+            self.gpu.queue.write_buffer(self.s.state.raw(), 32 + 508 * 4, bytemuck::cast_slice(&skipped));
+        }
+    }
+
+    /// The first layers of the sections after the first one. See skim.rs.
+    fn sections(&self) -> Vec<usize> {
+        skim::STEPS.iter().map(|s| (self.layers.len() as f32 * s.depth).round() as usize).collect()
+    }
+
+    pub(crate) fn residuals(&self) -> &Buf {
+        &self.s.h
+    }
+
+    /// Whether prompts can be skimmed. Layers with a rolling state would lose the thread, and the
+    /// drafter needs what all layers make of every token.
+    pub fn can_skim(&self) -> bool {
+        self.draft.is_none() && !self.rolls() && self.sections()[0] > 0 && self.gpu.wide_matrices == self.gpu.matrix_units
+    }
+
+    /// After section `index` has read `n` tokens, the last ones in a batch of `batch`: which of
+    /// them matter for the end.
+    pub(crate) fn pick(&self, index: usize, n: usize, batch: usize) -> Result<Vec<u32>> {
+        let a = &self.cfg.attn;
+        let cache = self.caches[self.sections()[index] - 1].as_ref().ok().context("a layer with attention")?;
+        let keys = self.read(cache.k.raw(), 0, cache.k.size() / cache.slots as u64 * n as u64)?;
+        let row = (a.heads * a.head_dim * 4) as u64;
+        let judges = skim::JUDGES.min(batch);
+        let queries = self.read(self.s.q.raw(), (batch - judges) as u64 * row, judges as u64 * row)?;
+        let layer = skim::Layer {
+            keys: bytemuck::cast_slice(&keys),
+            key_bits: self.kv.bits()[0],
+            queries: bytemuck::cast_slice(&queries),
+            heads: a.heads,
+            kv_heads: a.kv_heads,
+            head_dim: a.head_dim,
+        };
+        Ok(skim::pick(&layer, n, index))
     }
 
     /// Note which tokens stand at the positions from `at`, for drafts copied from earlier text.
