@@ -91,7 +91,20 @@ LFM3 has the same DFlash 2 drafter in all three programs. For Qwen3 4B (DFlash 2
 | Writing, 6 prompts, tokens per second | **8.8** | 6.6 |
 | Reading a prompt of 6,218 tokens, tokens per second | **718** | 277 |
 
-**neuralsplice.** On Windows its front door only passes requests on. With Qwen3 1.7B on three editing tasks, one run each, llama.cpp wrote 161 tokens per second alone and 158 behind the door. Its fast part needs a specially built llama.cpp, which was not tested. llama.cpp's own option for the same idea, `ngram-simple`, reached 462 and KVLM 437. On the two tasks with replies of equal length the two were level; on the third both replies were broken code of different lengths.
+**Editing a text**, tokens per second over eight tasks, such as renaming a field in code, correcting the spelling of a page or changing one row of a table. Most of such a reply already stands in the question, and KVLM copies it. llama.cpp can do that too when it is started with `--spec-type ngram-simple`. Median of two runs, up to 512 tokens.
+
+| Model | KVLM | llama.cpp with `ngram-simple` | Ollama | llama.cpp |
+|---|---:|---:|---:|---:|
+| LFM3 1.7B | **771** | 323 | 555 | 489 |
+| Qwen3 1.7B | **494** | 465 | 159 | 160 |
+| Gemma 3 1B | **777** | 524 | 203 | 203 |
+| Qwen3 4B | **169** | 124 | 80 | 79 |
+| Gemma 3 4B | **680** | 440 | 78 | 78 |
+| Qwen3 8B | **370** | 215 | 46 | 46 |
+
+The programs do not always write the same reply, and new words cost far more than copied ones, so compare whole rows and not single tasks.
+
+**neuralsplice.** On Windows its front door only passes requests on. On three earlier editing tasks with Qwen3 1.7B, llama.cpp wrote 161 tokens per second alone and 158 behind the door. Its fast part needs a specially built llama.cpp, which was not tested.
 
 What to know about these numbers:
 
@@ -107,7 +120,7 @@ Run it yourself with [`bench/bench.py`](bench/bench.py), which also explains how
 
 **Speculative decoding with DFlash 2.** A small drafter proposes 15 tokens at once. The large model checks them in a single pass and keeps the longest prefix it agrees with, plus one token of its own. With greedy decoding the text is exactly the text the large model writes alone. When a passage is hard to draft, KVLM measures that drafting does not pay and switches to plain decoding for a while.
 
-**Drafts copied from earlier text.** When a reply repeats something already in the conversation, the best draft is the text itself. In every round the GPU searches the whole context for an earlier occurrence of the last 8 to 32 tokens. If there is one, KVLM proposes what followed it then and skips the drafter. The large model checks the copy like any other draft. After a copy that turns out mostly wrong, only a match of 32 tokens is trusted until one works out again. The idea comes from [Strata](https://github.com/niko1221/strata); the search on the GPU is our own.
+**Drafts copied from earlier text.** When a reply repeats something already in the conversation, the best draft is the text itself. In every round the GPU searches the whole context for an earlier occurrence of the last 8 to 32 tokens. If there is one, KVLM proposes what followed it then and skips the drafter. The large model checks the copy like any other draft. Models without a drafter copy after 3 repeated tokens, and 32 tokens at a time while that works. When the reply departs from the old text for a word, KVLM goes on copying right behind that word. After a copy that turns out mostly wrong, only a match of 32 tokens is trusted until one works out again. The idea comes from [Strata](https://github.com/niko1221/strata); the search on the GPU is our own.
 
 Speed on the RTX 4070 in tokens per second, best of three runs, replies of up to 500 tokens, one prompt per task. The text was identical in all eight.
 

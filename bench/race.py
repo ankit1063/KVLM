@@ -40,7 +40,8 @@ RACES = {
                  engines=engines(LFM, "kvlm-lfm3-q4-draft", dict(draft_num_predict=15),
                                  ("DFlash 2 drafts, 8-bit cache", "DFlash 2 drafts of 15 tokens", "DFlash 2 drafts of 15 tokens"))),
     "qwen1.7b": dict(title="Qwen3 1.7B" + LAPTOP, prompt=first_prompt("short.txt"), engines=engines("qwen3:1.7b")),
-    "qwen4b": dict(title="Qwen3 4B" + LAPTOP, prompt=first_prompt("edits.txt"), engines=engines("qwen3:4b")),
+    "qwen4b": dict(title="Qwen3 4B" + LAPTOP, prompt=first_prompt("edits.txt"),
+                   engines=engines("qwen3:4b", notes=("DFlash 2 drafts and copied text", "its normal settings, no drafter", "its normal settings, no drafter"))),
     "gemma4b": dict(title="Gemma 3 4B" + LAPTOP, prompt=first_prompt("short.txt"), engines=engines("gemma3:4b")),
 }
 

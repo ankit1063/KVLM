@@ -16,7 +16,7 @@ Everything here was measured or checked on 26 December 2026, on one laptop with 
 
 - Reading a prompt of 60,000 tokens with LFM3 was slower than in llama.cpp (7,372 against 8,852 tokens per second). That was before the current matrix kernel, and has not been measured again.
 - With guessing, KVLM uses more graphics memory than the others for Qwen3 4B and 8B, because the drafter is loaded too.
-- A copied guess is at most 16 tokens long. Longer ones could speed up edits of long texts.
+- With a drafter, a copied guess is at most 16 tokens long. Without one it is 32.
 
 ## Missing
 
