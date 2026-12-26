@@ -109,6 +109,21 @@ impl Prompt<'_> {
     }
 }
 
+/// The start of the prompt that stays the same however the last message goes on, for
+/// [`crate::Engine::read_ahead`]. More text can change how its last word splits into tokens.
+pub fn settled_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Result<Vec<u32>> {
+    let mut settled = build_prompt(tok, messages, thinking)?;
+    for more in ["a", "1", " a", "\n", "."] {
+        let mut longer = messages.to_vec();
+        if let Some(m) = longer.last_mut() {
+            m.content.push_str(more);
+        }
+        let longer = build_prompt(tok, &longer, thinking)?;
+        settled.truncate(settled.iter().zip(&longer).take_while(|(a, b)| a == b).count());
+    }
+    Ok(settled)
+}
+
 /// Token ids of a conversation, ending where the assistant starts to write. `thinking` leaves a
 /// `<think>` block open. Ask [`Tokenizer::reasons`] what the model can do.
 pub fn build_prompt(tok: &Tokenizer, messages: &[Message], thinking: bool) -> Result<Vec<u32>> {

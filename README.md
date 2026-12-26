@@ -4,7 +4,7 @@ A small, fast engine for running a language model on your own GPU, with a deskto
 
 ![A finished reply, with the engine panel on the right](docs/images/chat-light.png)
 
-KVLM runs [LFM3 1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) by LiquidAI in 4-bit form, together with its DFlash 2 drafter. It does not wrap another engine: file loading, tokenizer, kernels, cache and decoding loop are all in this repository.
+Its default model is [LFM3 1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) by LiquidAI in 4-bit form, together with its DFlash 2 drafter. It also runs Qwen3 and Gemma 3 models that you already have in Ollama. KVLM does not wrap another engine: file loading, tokenizer, kernels, cache and decoding loop are all in this repository.
 
 ## Download
 
@@ -23,7 +23,7 @@ The downloads are not signed with a paid developer certificate, so both systems 
 
 - **Rounds.** Each column is one round of speculative decoding: blue tokens were drafted by the small model and kept, the amber one was written by the large model.
 - **Speed** of writing and of reading the prompt, and the time to the first token.
-- **Tokens** in the reply: prompt tokens reused from the cache, newly read, spent on thinking, and in the answer.
+- **Tokens** in the reply: prompt tokens reused from the cache, read while you typed, newly read, spent on thinking, and in the answer.
 - **Graphics memory**, split into model, drafter, conversation cache, short-term state and working space.
 - **Puzzle answers** from small exact networks, described below.
 - **The model's reasoning**, live, folded away once the answer starts.
@@ -81,6 +81,18 @@ Speed on the RTX 4070 in tokens per second, best of three runs, replies of up to
 **A smaller KV cache.** Keys and values are stored in 16, 8 or 4 bits, with one scale per 32 values. The 4-bit format first applies a Walsh-Hadamard rotation, which spreads outliers so that 15 levels lose less. Follow-up messages reuse the cache instead of reading the conversation again.
 
 **Integer kernels.** Activations are quantised to 8 bits in blocks that line up with the weight blocks, so matrix products use the GPU's packed dot product. Weights are interleaved over 32 rows. The attention kernel never stores a score matrix: it folds the softmax into its scan of the context, and up to 16 tokens share every key they read.
+
+**One-pass attention on NVIDIA's matrix units.** When a GPU offers cooperative matrices that work across a whole workgroup, KVLM reads prompts with them: one workgroup takes 64 tokens by 64 positions of a head. How the keys and values are loaded matters most. The usual load goes through the GPU's small shared memory, which limits how many groups run at once; a load by tensor layout does not. For Qwen3 4B this cut attention from 19 to 13 ms per 256 tokens at 2,048 tokens of context. Other GPUs use the integer kernels.
+
+**Reading while you type.** Paste a long text into the app and the model starts to read it at once, one block of 256 tokens at a time, while you write your question. Only the part that further typing cannot change is read. Sending the message interrupts it after the current block, and whatever was read stays in the cache. If you wait until it is done, the first token comes almost at once. Measured once per model on the RTX 4070 with about 3,500 tokens:
+
+| Model | First token, text read after sending | Text read while typing |
+| --- | --- | --- |
+| LFM3 1.7B | 320 ms | 13 ms |
+| Qwen3 4B | 870 ms | 32 ms |
+| Gemma 3 4B | 745 ms | 28 ms |
+
+The total work is the same, and a little more if you delete the text again. Replies can differ in wording, because reading in different blocks rounds differently (`examples/ahead.rs`).
 
 **The GPU is never idle.** Up to three steps are queued ahead. Accepting drafted tokens happens on the GPU, so a step does not wait for the CPU.
 
@@ -145,7 +157,9 @@ kvlm-cli run --kv q4 --draft off --no-think "Name three rivers"
 kvlm-cli solve "Solve the Tower of Hanoi with 4 disks"
 kvlm-cli solve maze.txt
 kvlm-cli devices
-kvlm-cli bench bench/prompts.txt
+kvlm-cli models
+kvlm-cli run --model qwen3:4b "Name three rivers"
+kvlm-cli bench bench/short.txt
 kvlm-cli serve
 ```
 
@@ -170,7 +184,7 @@ Supported options are `temperature`, `top_k`, `top_p`, `repeat_penalty`, `seed`,
 
 What differs from Ollama:
 
-- There is one model, and it stays in memory until you stop the server.
+- One model is in memory at a time.
 - Images, enforced JSON output, embeddings and the `context` field of `/api/generate` are refused with an error.
 - `tool_choice` can switch tools off but cannot force a call.
 - Only programs on your own computer can connect, and websites are turned away.
@@ -218,7 +232,9 @@ this off in the command line tool and the server; the app has no switch for it y
 
 ## Limits
 
-- KVLM runs one model, LFM3 1.7B, in one 4-bit format.
+- Tested models are LFM3 1.7B, Qwen3 (1.7B, 4B, 8B) and Gemma 3 (1B, 4B). There is code for Llama and Mistral files, but it has never been run on one. Models must fit in graphics memory.
+- Only LFM3 has a drafter. The other models draft only by copying earlier text.
+- With Qwen3 1.7B the 4-bit cache loses much quality (KL divergence 0.31). Keep the default 8 bits there.
 - The server is part of the command line tool, not of the app.
 - One conversation at a time. Chats are not saved when you close the app.
 
@@ -231,7 +247,7 @@ this off in the command line tool and the server; the app has no switch for it y
 - [Strata](https://github.com/niko1221/strata) by Niko1221 and contributors (MIT), for drafting by looking up repeated text, for distrusting copies after a failure, and for the example of serving local programs. No code was copied.
 - [Ollama](https://github.com/ollama/ollama) (MIT), whose API the server follows. The server's code is our own.
 - [QuaRot](https://arxiv.org/abs/2404.00456), for rotating values before low-bit quantisation.
-- [llama.cpp](https://github.com/ggml-org/llama.cpp), which defines the GGUF format and served as a reference for correct output.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), which defines the GGUF format, served as a reference for correct output, and showed which matrix shapes and tensor loads work well on NVIDIA GPUs. No code was copied.
 - [Rune](https://github.com/anomalyco/rune), the UI framework.
 
 KVLM's own code is under the [MIT License](LICENSE).

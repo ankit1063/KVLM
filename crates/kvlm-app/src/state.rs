@@ -11,6 +11,8 @@ use rune::{TextEdit, Waker};
 use rune_kit::SelectState;
 use std::{collections::VecDeque, time::Instant};
 
+/// From this many bytes of typed or pasted text on, the model starts to read before it is sent.
+const READ_AHEAD: usize = 600;
 /// Rounds kept for the strip in the engine panel.
 pub const STRIP: usize = 46;
 
@@ -71,6 +73,8 @@ pub struct App {
     pub drafter: bool,
     pub turns: Vec<Turn>,
     pub draft: TextEdit,
+    /// The draft that the engine was last given to read ahead.
+    offered: String,
     pub thinking: bool,
     pub temperature: f32,
     pub speculation: Speculation,
@@ -106,6 +110,7 @@ impl App {
             drafter: false,
             turns: vec![],
             draft,
+            offered: String::new(),
             thinking: true,
             temperature: SamplingParams::default().temperature,
             speculation: Speculation::Adaptive,
@@ -185,6 +190,7 @@ impl App {
             return;
         }
         self.turns.clear();
+        self.offered.clear();
         self.rounds.clear();
         self.stats = GenStats { memory: self.stats.memory, ..GenStats::default() };
         self.send(Command::Reset);
@@ -200,18 +206,34 @@ impl App {
         self.ask(text);
     }
 
-    pub fn ask(&mut self, text: String) {
+    /// The conversation with `text` as its last message, and whether the model is to think.
+    fn messages(&self, text: &str) -> (Vec<Message>, bool) {
         let mut messages = vec![];
         for t in self.turns.iter().filter(|t| t.error.is_none()) {
             messages.push(Message::new(Role::User, t.user.as_str()));
             messages.push(Message::new(Role::Assistant, t.parts().1.unwrap_or_default().trim_end()));
         }
-        messages.push(Message::new(Role::User, text.as_str()));
+        messages.push(Message::new(Role::User, text));
         let thinking = match self.thinks {
             Thinks::Never => false,
             Thinks::OnRequest => self.thinking,
             Thinks::Always => true,
         };
+        (messages, thinking)
+    }
+
+    /// Let the engine read a long text while the question about it is still being typed.
+    fn read_ahead(&mut self) {
+        if self.busy || !self.ready() || self.draft.text.len() < READ_AHEAD || self.draft.text == self.offered {
+            return;
+        }
+        self.offered.clone_from(&self.draft.text);
+        let (messages, thinking) = self.messages(self.offered.trim_start_matches(['\r', '\n']));
+        self.send(Command::ReadAhead { messages, thinking });
+    }
+
+    pub fn ask(&mut self, text: String) {
+        let (messages, thinking) = self.messages(&text);
         self.turns.push(Turn {
             user: text,
             raw: String::new(),
@@ -224,6 +246,7 @@ impl App {
             error: None,
             solved: None,
         });
+        self.offered.clear();
         self.busy = true;
         self.prompt = Some((0, 0));
         self.rounds.clear();
@@ -246,6 +269,7 @@ impl App {
         let updates: Vec<Update> = link.updates.try_iter().collect();
         let any = !updates.is_empty();
         updates.into_iter().for_each(|u| self.apply(u));
+        self.read_ahead();
         any
     }
 
@@ -266,6 +290,7 @@ impl App {
                     self.temperature = SamplingParams::recommended(&arch, thinks != Thinks::Never).temperature;
                 }
                 (self.device, self.drafter, self.stage) = (device, drafter, Stage::Ready);
+                self.offered.clear();
                 (self.arch, self.thinks) = (arch, thinks);
                 self.stats.memory = memory;
             }

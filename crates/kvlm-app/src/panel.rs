@@ -120,7 +120,8 @@ fn tokens(s: &App, t: &Theme) -> El {
     let thought = s.turns.last().map_or(0, |t| t.thought_tokens);
     let n = |label, v: usize| (label, v as f64, v.to_string());
     let parts = [
-        n("Prompt, reused from before", st.cached_tokens),
+        n("Prompt, reused from before", st.cached_tokens - st.ahead_tokens),
+        n("Prompt, read while you typed", st.ahead_tokens),
         n("Prompt, newly read", st.prompt_tokens - st.cached_tokens),
         n("Thinking", thought),
         n("Answer", st.generated.saturating_sub(thought)),

@@ -11,6 +11,8 @@ use std::{collections::{HashMap, VecDeque}, path::PathBuf, sync::Arc, time::Inst
 
 /// Decode steps queued on the GPU before the first result is read back.
 const IN_FLIGHT: usize = 3;
+/// Reading ahead waits until this many tokens are new, or every key press would start it.
+const LEAST_AHEAD: usize = 128;
 /// Rolling caches keep enough history to step back this far without a checkpoint.
 const MAX_REWIND: usize = 240;
 
@@ -73,8 +75,10 @@ pub enum StopReason {
 #[derive(Clone, Debug, Default)]
 pub struct GenStats {
     pub prompt_tokens: usize,
-    /// Prompt tokens found in the cache from an earlier turn.
+    /// Prompt tokens found in the cache, from an earlier turn or from reading ahead.
     pub cached_tokens: usize,
+    /// Those of them that [`Engine::read_ahead`] had read.
+    pub ahead_tokens: usize,
     pub prompt_seconds: f64,
     pub generated: usize,
     /// Time from the first generated token to the latest one.
@@ -120,6 +124,10 @@ pub struct Engine {
     written: usize,
     /// Prefix length covered by the saved rolling state.
     checkpoint: usize,
+    /// Prefix length of the rolling state kept for the disk, or 0.
+    early: usize,
+    /// Tokens at the end of `cached` that were read ahead of a question.
+    ahead: usize,
     saved: Option<Store>,
     readbacks: Vec<wgpu::Buffer>,
     /// Observed seconds per plain step and per speculative round.
@@ -141,6 +149,8 @@ impl Engine {
             cached: vec![],
             written: 0,
             checkpoint: 0,
+            early: 0,
+            ahead: 0,
             // Without a usable folder the engine works as before.
             saved: opt.prompts.as_ref().and_then(|dir| Store::open(dir, opt).ok()),
             readbacks: vec![],
@@ -177,6 +187,8 @@ impl Engine {
         self.cached.clear();
         self.written = 0;
         self.checkpoint = 0;
+        self.early = 0;
+        self.ahead = 0;
     }
 
     fn submit(&self, pass: Pass) {
@@ -208,7 +220,7 @@ impl Engine {
         let Some(f) = store.find(prompt, rolls, MAX_REWIND).filter(|f| f.at >= common + WORTHWHILE) else { return };
         // Whatever happens, the old caches are gone.
         self.cached.clear();
-        (self.written, self.checkpoint) = (0, 0);
+        (self.written, self.checkpoint, self.early, self.ahead) = (0, 0, 0, 0);
         let model = &self.model;
         let loaded = store.load(&f, |n| model.export_sizes(n, f.early), |i, data| model.import(i, data, f.early));
         if let Ok(mut tokens) = loaded {
@@ -216,6 +228,58 @@ impl Engine {
             self.written = tokens.len();
             self.cached = tokens;
         }
+    }
+
+    /// Find the start of `text` in the caches or on disk, and forget what does not belong to it.
+    fn resume(&mut self, text: &[u32]) -> usize {
+        self.load_saved(text);
+        let before = self.cached.len();
+        let done = self.reuse_prefix(text);
+        self.cached.truncate(done);
+        self.ahead = self.ahead.saturating_sub(before - done);
+        if self.early > done {
+            self.early = 0;
+        }
+        done
+    }
+
+    /// Whether later turns may need the rolling state from before the end of a text.
+    fn keeps_early(&self) -> bool {
+        self.saved.is_some() && self.model.rolls() && self.early == 0
+    }
+
+    /// Read a text whose question is still being typed, so that [`Engine::generate`] finds it in
+    /// the caches. `go_on` is asked before every block; whatever was read by then stays.
+    /// Returns the number of tokens read.
+    pub fn read_ahead(&mut self, text: &[u32], mut go_on: impl FnMut() -> bool) -> Result<usize> {
+        ensure!(text.iter().all(|&t| (t as usize) < self.model.cfg.vocab), "token id outside the vocabulary");
+        let common = self.cached.iter().zip(text).take_while(|(a, b)| a == b).count();
+        if text.len() < common + LEAST_AHEAD {
+            return Ok(0);
+        }
+        self.model.reserve(text.len() + self.model.block())?;
+        let start = self.resume(text);
+        for batch in text[start..].chunks(MAX_BATCH) {
+            if !go_on() {
+                break;
+            }
+            let past = self.cached.len();
+            self.model.write_state(
+                StateHead { past: past as u32, n: batch.len() as u32, penalty: 1.0, ..Default::default() },
+                batch,
+            );
+            self.submit(Pass::Prompt { n: batch.len(), sample: false });
+            self.cached.extend_from_slice(batch);
+            self.written = self.cached.len();
+            self.ahead += batch.len();
+            // One block at a time: a question that arrives now should not wait for more.
+            self.model.gpu.wait()?;
+        }
+        if self.cached.len() == text.len() && text.len() >= WORTHWHILE && self.keeps_early() {
+            self.model.save_early();
+            self.early = text.len();
+        }
+        Ok(self.cached.len() - start)
     }
 
     /// Generate a reply to `prompt`. `on_event` returns `false` to cancel.
@@ -240,19 +304,17 @@ impl Engine {
         self.model.write_seen(&seen);
 
         // --- prompt ---------------------------------------------------------------------
-        self.load_saved(prompt);
-        let mut done = self.reuse_prefix(prompt);
+        let mut done = self.resume(prompt);
         stats.cached_tokens = done;
-        let mut early = 0;
-        self.cached.truncate(done);
+        stats.ahead_tokens = std::mem::take(&mut self.ahead).min(done);
         while done < prompt.len() {
             let batch = &prompt[done..(done + MAX_BATCH).min(prompt.len())];
             let last = done + batch.len() == prompt.len();
             // Far enough from the end for another question, and only once.
             let left = prompt.len() - done;
-            if self.saved.is_some() && self.model.rolls() && early == 0 && done >= WORTHWHILE && left <= 2 * MAX_BATCH && left > MAX_BATCH {
+            if self.keeps_early() && done >= WORTHWHILE && left <= 2 * MAX_BATCH && left > MAX_BATCH {
                 self.model.save_early();
-                early = done;
+                self.early = done;
             }
             self.model.write_state(
                 StateHead { past: done as u32, n: batch.len() as u32, penalty, ..Default::default() },
@@ -285,8 +347,9 @@ impl Engine {
                 self.decode_sampled(first, &mut run, &mut sampler, &mut seen)?;
             }
         }
+        let early = std::mem::take(&mut self.early);
         if let Some(store) = &mut self.saved
-            && prompt.len() - run.stats.cached_tokens >= WORTHWHILE
+            && prompt.len() - run.stats.cached_tokens + run.stats.ahead_tokens >= WORTHWHILE
             && !store.has(prompt)
         {
             let parts = self.model.export(prompt.len(), early > 0)?;

@@ -1,86 +1,180 @@
-"""Compare KVLM with Ollama on the same model file, prompts and GPU.
+"""Compare KVLM with Ollama and llama.cpp on the same model files, prompts and GPU.
 
-    python bench/bench.py <config> [<config> ...] [--runs 3] [--max 384] [--json out.json]
+    python bench/bench.py [<model> ...] [--engines kvlm ollama] [--sets short long edits]
+                          [--runs 3] [--max 384] [--json out.json]
 
-Configs: kvlm-plain, kvlm (DFlash 2), each with an optional -f16 or -q4 suffix,
-         ollama-plain, ollama-draft4 (its default), ollama-draft8, ollama-draft15.
-Ollama models are made with:
+Models are names that both programs know, such as qwen3:4b; `kvlm-cli models` lists them. LFM3 has
+to be given to Ollama first, once alone and once with its drafter:
+
     ollama create kvlm-lfm3-q4 -f Modelfile         FROM <LFM3-1.7B-QAD-Q4_0.gguf>
     ollama create kvlm-lfm3-q4-draft -f Modelfile   the same, plus DRAFT <LFM3-1.7B-DFlash2-Q4_0.gguf>
 
-Greedy decoding. Every prompt runs several times; the run with the median time counts.
-Speeds are total tokens over total seconds across all prompts, as each engine reports them.
-"steady" is the median run's speed as a share of the best run's, for the prompt where that is lowest.
+Engines: kvlm          its normal settings
+         kvlm-plain    without drafting
+         ollama        its normal settings; for LFM3 with the drafter and 15 tokens a draft,
+                       which is faster than the 4 it uses by default
+         ollama-plain  without a drafter
+         llama.cpp     its own server, LLAMA_SERVER, here the one that Ollama ships. All layers on
+                       the GPU, flash attention, and for LFM3 the drafter with 15 tokens
+         llama.cpp-plain  without a drafter
+
+Greedy decoding, one engine at a time, each prompt from an empty cache. Every prompt runs --runs
+times and the run with the median time counts, so use an odd number. Speeds are total tokens
+over total seconds of a set, as each engine reports them. "memory" is what nvidia-smi shows at most.
 """
 
-import argparse, json, os, subprocess, urllib.request
+import argparse, json, os, subprocess, threading, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).parent
 CLI = os.environ.get("KVLM_CLI", "kvlm-cli")
-TEMPLATE = "<|startoftext|><|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>"
+OLLAMA = "http://127.0.0.1:11434/api/"
+LFM = "lfm3:1.7b"
 
 
-def kvlm(config, file, runs, most):
-    draft = "off" if "plain" in config else "adaptive"
-    kv = next((k for k in ("f16", "q4") if config.endswith(k)), "q8")
-    out = subprocess.run(
-        [CLI, "bench", str(file), "--draft", draft, "--kv", kv, "--runs", str(runs), "--max", str(most)],
-        capture_output=True, text=True, check=True).stdout
+def kvlm(model, plain, file, runs, most):
+    think = [] if model == LFM else ["--no-think"]
+    command = [CLI, "bench", str(file), "--model", model, *think, "--draft", "off" if plain else "adaptive",
+               "--runs", str(runs), "--max", str(most)]
+    out = subprocess.run(command, capture_output=True, text=True, check=True).stdout
     rows = [line.split("\t") for line in out.splitlines()[1:]]
     return [(int(r[0]), int(r[2]), float(r[3]), int(r[4]), float(r[5])) for r in rows]
 
 
-def ollama(config, file, runs, most):
+def post(path, body):
+    request = urllib.request.Request(OLLAMA + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(request, timeout=300))
+
+
+def ollama(model, plain, file, runs, most):
     options = dict(temperature=0, repeat_penalty=1.0, num_ctx=8192)
-    model = "kvlm-lfm3-q4"
-    if "draft" in config:
-        model += "-draft"
-        options["draft_num_predict"] = int(config.split("draft")[1])
+    body = dict(stream=False, model=model, options=options)
+    if model == LFM:
+        body["model"] = "kvlm-lfm3-q4" + ("" if plain else "-draft")
+        options |= {} if plain else dict(draft_num_predict=15)
+    elif "thinking" in post("show", dict(model=model)).get("capabilities", []):
+        body["think"] = False
 
     def ask(text, most=most):
-        body = dict(model=model, prompt=TEMPLATE.format(text), raw=True, stream=False,
-                    options=options | dict(num_predict=most))
-        request = urllib.request.Request("http://127.0.0.1:11434/api/generate", json.dumps(body).encode(),
-                                         {"Content-Type": "application/json"})
-        return json.load(urllib.request.urlopen(request, timeout=300))
+        return post("chat", body | dict(messages=[dict(role="user", content=text)], options=options | dict(num_predict=most)))
 
     ask("Count from one to fifty.")
     rows = []
     for i, prompt in enumerate(p for p in file.read_text(encoding="utf8").splitlines() if p.strip()):
         for run in range(runs):
-            r = ask(prompt)
+            r = ask(prompt.replace("\\n", "\n"))
             # Ollama serves a repeated prompt from its cache, so only the first run counts for reading.
             read = rows[-1][2] if run else r["prompt_eval_duration"] / 1e9
             rows.append((i, r["prompt_eval_count"], read, r["eval_count"], r["eval_duration"] / 1e9))
+    post("generate", dict(model=body["model"], keep_alive=0))
     return rows
 
 
-def speed(rows, tokens, seconds):
-    """Total tokens per second over the median run of every prompt."""
-    n = t = 0
+def llama(model, plain, file, runs, most):
+    """llama-server on the model file that Ollama uses."""
+    def path(name, key="FROM"):
+        lines = post("show", dict(model=name))["modelfile"].splitlines()
+        return next(line.split(" ", 1)[1].strip().strip('"') for line in lines if line.startswith(key + " "))
+
+    ours = model == LFM
+    server = Path(os.environ["LLAMA_SERVER"])
+    command = [server, "-m", path("kvlm-lfm3-q4-draft" if ours else model), "--port", "11600", "--host", "127.0.0.1",
+               "-ngl", "999", "-c", "8192", "-np", "1", "-fa", "on", "--jinja"]
+    if ours and not plain:
+        command += ["-md", path("kvlm-lfm3-q4-draft", "DRAFT"), "--spec-type", "draft-dflash2", "--spec-draft-n-max", "15",
+                    "--spec-draft-ngl", "999"]
+    # The CUDA library that comes with Ollama lies in a folder of its own.
+    cuda = server.parent / "cuda_v13"
+    env = dict(os.environ)
+    if cuda.exists():
+        env |= dict(PATH=f"{cuda};{server.parent};{env['PATH']}", GGML_BACKEND_PATH=str(cuda / "ggml-cuda.dll"))
+    process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def ask(text, most=most):
+        body = dict(messages=[dict(role="user", content=text)], temperature=0, max_tokens=most, cache_prompt=False,
+                    chat_template_kwargs=dict(enable_thinking=ours))
+        request = urllib.request.Request("http://127.0.0.1:11600/v1/chat/completions", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(request, timeout=300))["timings"]
+
+    try:
+        for _ in range(240):
+            try:
+                urllib.request.urlopen("http://127.0.0.1:11600/health", timeout=1)
+                break
+            except OSError:
+                if process.poll() is not None:
+                    raise RuntimeError(f"{server.name} did not start")
+                time.sleep(0.25)
+        ask("Count from one to fifty.")
+        rows = []
+        for i, prompt in enumerate(p for p in file.read_text(encoding="utf8").splitlines() if p.strip()):
+            for _ in range(runs):
+                t = ask(prompt.replace("\\n", "\n"))
+                rows.append((i, t["prompt_n"], t["prompt_ms"] / 1e3, t["predicted_n"], t["predicted_ms"] / 1e3))
+        return rows
+    finally:
+        process.terminate()
+        process.wait()
+
+
+def median(rows, seconds):
+    """The run with the median time, for every prompt."""
     for i in sorted({r[0] for r in rows}):
         mine = sorted((r for r in rows if r[0] == i), key=lambda r: r[seconds])
-        n, t = n + mine[len(mine) // 2][tokens], t + mine[len(mine) // 2][seconds]
-    return n / t
+        yield mine[len(mine) // 2]
+
+
+def speed(rows, tokens, seconds):
+    runs = list(median(rows, seconds))
+    return sum(r[tokens] for r in runs) / sum(r[seconds] for r in runs)
+
+
+class Memory(threading.Thread):
+    """The most GPU memory in use while `with` runs, in MB."""
+
+    def __enter__(self):
+        self.most, self.over = 0, threading.Event()
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.over.set()
+        self.join()
+
+    def run(self):
+        ask = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+        while not self.over.wait(2):
+            try:
+                self.most = max(self.most, int(subprocess.run(ask, capture_output=True, text=True).stdout.split()[0]))
+            except (OSError, ValueError, IndexError):
+                return
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("configs", nargs="+")
-    ap.add_argument("--file", type=Path, default=HERE / "prompts.txt")
+    ap.add_argument("models", nargs="*", default=[LFM])
+    ap.add_argument("--engines", nargs="+", default=["kvlm", "ollama"])
+    ap.add_argument("--sets", nargs="+", default=["short", "long", "edits"])
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--max", type=int, default=384)
     ap.add_argument("--json", type=Path)
     a = ap.parse_args()
     results = {}
-    for c in a.configs:
-        rows = (kvlm if c.startswith("kvlm") else ollama)(c, a.file, a.runs, a.max)
-        each = [speed([r for r in rows if r[0] == i], 3, 4) for i in sorted({r[0] for r in rows})]
-        steady = min(min(x) / sorted(x)[len(x) // 2] for i in {r[0] for r in rows} for x in [[r[4] for r in rows if r[0] == i]])
-        results[c] = dict(steady=steady, decode=speed(rows, 3, 4), prompt=speed(rows, 1, 2), each=each, rows=rows)
-        print(f"{c:16} writing {results[c]['decode']:6.1f} tok/s   prompt {results[c]['prompt']:7.0f} tok/s   "
-              f"steady {steady:4.0%}   " + " ".join(f"{x:.0f}" for x in each), flush=True)
-    if a.json:
-        old = json.loads(a.json.read_text()) if a.json.exists() else {}
-        a.json.write_text(json.dumps(old | results))
+    for model in a.models:
+        for name in a.sets:
+            for engine in a.engines:
+                run = kvlm if engine.startswith("kvlm") else llama if engine.startswith("llama") else ollama
+                with Memory() as memory:
+                    rows = run(model, engine.endswith("plain"), HERE / f"{name}.txt", a.runs, a.max)
+                first = sorted(r[2] for r in median(rows, 2))
+                each = [r[3] / r[4] for r in median(rows, 4)]
+                r = dict(writing=speed(rows, 3, 4), reading=speed(rows, 1, 2), first_token=first[len(first) // 2],
+                         memory=memory.most, each=each, rows=rows)
+                results[f"{model} {name} {engine}"] = r
+                print(f"{model:11} {name:6} {engine:15} writing {r['writing']:6.1f} tok/s   reading {r['reading']:7.0f} tok/s   "
+                      f"first token {r['first_token'] * 1000:5.0f} ms   memory {r['memory']:5} MB   "
+                      + " ".join(f"{x:.0f}" for x in each), flush=True)
+                if a.json:
+                    old = json.loads(a.json.read_text()) if a.json.exists() else {}
+                    a.json.write_text(json.dumps(old | results))

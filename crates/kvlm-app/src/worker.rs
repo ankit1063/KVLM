@@ -2,7 +2,7 @@
 
 use kvlm_core::{
     Engine, EngineOptions, Event, GenParams, GenStats, KvPrecision, Model, StopReason,
-    chat::{Message, Thinks, build_prompt},
+    chat::{Message, Thinks, build_prompt, settled_prompt},
     fetch,
     gpu::MemoryUse,
     library::{self, Facts},
@@ -13,7 +13,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     time::Instant,
@@ -24,6 +24,8 @@ pub enum Command {
     Load(Model, KvPrecision),
     /// `solvers` lets a looped network answer when the last message is a puzzle.
     Generate { messages: Vec<Message>, thinking: bool, solvers: bool, params: GenParams },
+    /// Read a conversation whose last message is still being typed.
+    ReadAhead { messages: Vec<Message>, thinking: bool },
     Reset,
 }
 
@@ -50,10 +52,13 @@ pub struct Link {
     pub commands: Sender<Command>,
     pub updates: Receiver<Update>,
     pub cancel: Arc<AtomicBool>,
+    /// Commands that the engine has not taken up yet.
+    waiting: Arc<AtomicUsize>,
 }
 
 impl Link {
     pub fn send(&self, c: Command) {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         // Fails only when the thread is gone, which it has reported already.
         let _ = self.commands.send(c);
     }
@@ -67,6 +72,8 @@ pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Link {
     let (outbox, updates) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let more = waiting.clone();
     look_for_models(outbox.clone(), wake.clone());
     std::thread::Builder::new()
         .name("engine".into())
@@ -77,9 +84,10 @@ pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Link {
             };
             let mut engine = None;
             for c in inbox {
+                more.fetch_sub(1, Ordering::Relaxed);
                 // A driver error panics deep inside wgpu. Report it and drop the engine, so that
                 // the window can offer to load it again.
-                let done = catch_unwind(AssertUnwindSafe(|| run(c, &mut engine, &stop, &send)));
+                let done = catch_unwind(AssertUnwindSafe(|| run(c, &mut engine, &stop, &more, &send)));
                 if let Err(e) = done {
                     let text = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied());
                     let first = text.and_then(|t| t.lines().find(|l| !l.trim().is_empty())).unwrap_or("unknown error");
@@ -89,7 +97,7 @@ pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Link {
             }
         })
         .expect("the system can start a thread");
-    Link { commands, updates, cancel }
+    Link { commands, updates, cancel, waiting }
 }
 
 /// Reading the heads of all model files takes a second, so it does not hold up the engine.
@@ -103,7 +111,7 @@ fn look_for_models(outbox: Sender<Update>, wake: Arc<dyn Fn() + Send + Sync>) {
     let _ = std::thread::Builder::new().name("models".into()).spawn(look);
 }
 
-fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, send: &dyn Fn(Update)) {
+fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, waiting: &AtomicUsize, send: &dyn Fn(Update)) {
     let dir = fetch::models_dir();
     match c {
         Command::Download => {
@@ -162,6 +170,14 @@ fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, send: &dyn Fn
                 Ok(s) => Update::Done(s),
                 Err(e) => Update::Failed(format!("{e:#}")),
             });
+        }
+        Command::ReadAhead { messages, thinking } => {
+            // Newer text or a question makes this one out of date.
+            let alone = || waiting.load(Ordering::Relaxed) == 0;
+            if let Some(e) = engine.as_mut().filter(|_| alone()) {
+                // Nothing depends on it: if it fails, the question reports why.
+                let _ = settled_prompt(&e.tokenizer, &messages, thinking).and_then(|text| e.read_ahead(&text, alone));
+            }
         }
         Command::Reset => {
             if let Some(e) = engine {

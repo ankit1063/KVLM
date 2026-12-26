@@ -95,6 +95,18 @@ mod scenes {
             chat(s, usize::MAX)
         }),
         ("thinking", |s| chat(s, 40)),
+        ("pasted", |s| {
+            // A long text goes in, the model reads it, and the question follows.
+            ready(s);
+            let text = include_str!("../../../bench/long.txt");
+            s.draft = rune::TextEdit::new(text);
+            s.poll();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            s.draft = rune::TextEdit::new(&format!("{text}\n\nWhat is this text about? Answer in three sentences."));
+            s.poll();
+            s.submit();
+            follow(s, usize::MAX);
+        }),
         ("other-model", |s| {
             // The first one after LFM3, with the list open.
             s.model = library::list().into_iter().find(|m| m.name != library::DEFAULT && m.facts().is_ok());
@@ -115,6 +127,11 @@ mod scenes {
     fn chat(s: &mut App, updates: usize) {
         ready(s);
         s.ask("Write a Python function that returns the n-th Fibonacci number, and explain it in two sentences.".into());
+        follow(s, updates);
+    }
+
+    /// Apply up to `updates` engine updates of a reply.
+    fn follow(s: &mut App, updates: usize) {
         for _ in 0..updates {
             let Some(Ok(u)) = s.link.as_ref().map(|l| l.updates.recv()) else { break };
             s.apply(u);
