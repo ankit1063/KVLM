@@ -27,6 +27,7 @@ kvlm-cli solve <puzzle or file>   solve a puzzle with a looped network, no model
   --max <n>                       longest reply in tokens (run: 4096, bench: 384)
   --runs <n>                      timed runs of each prompt (default: 3)
   --port <n>                      serve: port to listen on (default: 11434, Ollama's; 11435 if taken)
+  --no-disk                       do not keep long prompts on disk (bench: --disk to do so)
   --no-copy                       never copy drafts from earlier text
   --greedy                        always take the likeliest token (bench does)
   --no-think                      answer without reasoning first
@@ -41,6 +42,8 @@ struct Options {
     runs: usize,
     port: Option<u16>,
     copy: bool,
+    /// Keep long prompts on disk. By default all commands but `bench` do.
+    disk: Option<bool>,
     greedy: bool,
     thinking: bool,
     net: Option<String>,
@@ -57,6 +60,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
         runs: 3,
         port: None,
         copy: true,
+        disk: None,
         greedy: false,
         thinking: true,
         net: None,
@@ -88,6 +92,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--net" => o.net = Some(value()?),
             "--port" => o.port = Some(value()?.parse()?),
             "--no-copy" => o.copy = false,
+            "--no-disk" => o.disk = Some(false),
+            "--disk" => o.disk = Some(true),
             "--greedy" => o.greedy = true,
             "--no-think" => o.thinking = false,
             _ if a.starts_with("--") => bail!("unknown option {a}"),
@@ -119,7 +125,7 @@ fn main() -> Result<()> {
         "bench" if o.rest.len() == 1 => bench(&o),
         "serve" if o.rest.is_empty() => {
             let port = server::listen(o.port)?;
-            let engine = EngineOptions { device: o.device, kv: o.kv, ..Default::default() };
+            let engine = EngineOptions { device: o.device, kv: o.kv, prompts: saved(&o), ..Default::default() };
             server::serve(port, server::Settings { model: find(&o)?, engine, draft: o.draft, copy: o.copy })
         }
         "solve" if o.rest.len() == 1 => solve(&o),
@@ -154,7 +160,12 @@ fn find(o: &Options) -> Result<Model> {
 fn load(o: &Options) -> Result<Engine> {
     let m = find(o)?;
     let draft = m.draft.filter(|_| o.draft != Speculation::Off);
-    Engine::load(&EngineOptions { model: m.path, draft, device: o.device, kv: o.kv }, |_| {})
+    Engine::load(&EngineOptions { model: m.path, draft, device: o.device, kv: o.kv, prompts: saved(o) }, |_| {})
+}
+
+/// Where to keep the caches of long prompts. A benchmark measures reading, so it has to be asked.
+fn saved(o: &Options) -> Option<std::path::PathBuf> {
+    o.disk.unwrap_or(std::env::args().nth(1).as_deref() != Some("bench")).then(kvlm_core::prompts::default_dir)
 }
 
 fn run(o: &Options) -> Result<()> {

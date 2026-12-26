@@ -392,6 +392,8 @@ pub struct GpuModel {
     reach: usize,
     graph: Graph,
     checkpoint: Vec<(Buf, Buf)>,
+    /// The rolling state shortly before the end of the prompt, for the copy on disk.
+    early: Vec<Buf>,
     ts: Option<Profiler>,
     /// Copy drafts from earlier text where possible, instead of running the drafter.
     pub copying: bool,
@@ -549,6 +551,7 @@ impl GpuModel {
             reach: 0,
             graph: Graph::default(),
             checkpoint: vec![],
+            early: vec![],
             ts: None,
             copying: true,
             planned: Default::default(),
@@ -1359,6 +1362,56 @@ impl GpuModel {
             enc.copy_buffer_to_buffer(from.raw(), 0, to.raw(), 0, from.size());
         }
         self.gpu.queue.submit([enc.finish()]);
+    }
+
+    /// Remember the rolling state for `export`, apart from the checkpoint.
+    pub fn save_early(&mut self) {
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        if self.early.is_empty() {
+            self.early = self.rolling().iter().map(|b| self.gpu.storage(MemKind::ConvState, "early state", b.size())).collect();
+        }
+        for (live, saved) in self.rolling().iter().zip(&self.early) {
+            enc.copy_buffer_to_buffer(live.raw(), 0, saved.raw(), 0, live.size());
+        }
+        self.gpu.queue.submit([enc.finish()]);
+    }
+
+    /// The caches that are addressed by position, the drafter's included, and the bytes that
+    /// `n` tokens take in each.
+    fn positions(&self, n: usize) -> Vec<(&Buf, u64)> {
+        let full = self.layers.iter().zip(&self.caches).filter(|(l, _)| l.kind == LayerKind::Full);
+        let caches = full.filter_map(|(_, c)| c.as_ref().ok()).chain(&self.draft_caches);
+        caches.flat_map(|c| [&c.k, &c.v].map(|b| (b, b.size() / c.slots as u64 * n as u64))).collect()
+    }
+
+    /// Everything needed to continue after the last checkpoint, `n` tokens into the text: the
+    /// caches, the rolling state there and, with `early`, that of `save_early`.
+    pub fn export(&self, n: usize, early: bool) -> Result<Vec<Vec<u8>>> {
+        let mut parts = self.positions(n);
+        parts.extend(self.checkpoint.iter().map(|(_, saved)| (saved, saved.size())));
+        if early {
+            parts.extend(self.early.iter().map(|b| (b, b.size())));
+        }
+        parts.into_iter().map(|(b, bytes)| self.read(b.raw(), 0, bytes)).collect()
+    }
+
+    /// The sizes of the parts of `export` that `import` needs.
+    pub fn export_sizes(&self, n: usize, early: bool) -> Vec<u64> {
+        let rolling: Vec<u64> = self.rolling().iter().map(|b| b.size()).collect();
+        let copies = 1 + early as usize;
+        self.positions(n).iter().map(|p| p.1).chain((0..copies).flat_map(|_| rolling.clone())).collect()
+    }
+
+    /// Put back part `i` of `export`. With `early`, the rolling state is the early one.
+    pub fn import(&self, i: usize, data: &[u8], early: bool) {
+        let fixed = self.positions(0);
+        let rolling = self.rolling();
+        let to = match i.checked_sub(fixed.len()) {
+            None => fixed[i].0,
+            Some(r) if early == (r >= rolling.len()) => rolling[r % rolling.len()],
+            Some(_) => return,
+        };
+        self.gpu.queue.write_buffer(to.raw(), 0, data);
     }
 
     /// Blocking read of a buffer. For tests, tools and the sampling path.

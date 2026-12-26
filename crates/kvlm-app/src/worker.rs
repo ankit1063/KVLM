@@ -126,7 +126,7 @@ fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, send: &dyn Fn
         Command::Load(model, kv) => {
             // Free the old model first: both may not fit in GPU memory together.
             *engine = None;
-            let opt = EngineOptions { model: model.path, draft: model.draft, device: None, kv };
+            let opt = EngineOptions { model: model.path, draft: model.draft, device: None, kv, prompts: Some(kvlm_core::prompts::default_dir()) };
             match Engine::load(&opt, |p| send(Update::Loading(p))) {
                 Ok(e) => {
                     let info = &e.gpu().info;

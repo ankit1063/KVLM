@@ -196,6 +196,26 @@ cargo test --release -p kvlm-core --lib
 
 Developer tools check the engine. `gpucheck` compares the GPU's logits with a plain CPU implementation and times every kernel. `lookup` measures what copied drafts gain. `selftest` checks that speculative and plain decoding agree, that follow-up messages reuse the cache correctly, and how much each cache format loses.
 
+## Long prompts on disk
+
+After a reply to a prompt with 512 or more new tokens, KVLM writes the model's cache to
+`.kvlm/prompts` in your home folder. A later prompt that starts with the same text loads it
+instead of reading the text again, even after a restart. Measured on an RTX 4070 Laptop with a WD
+SN560 NVMe drive, after a restart and with the file no longer in Windows' memory:
+
+| Model | Prompt | Read it | Same prompt from disk | Another short question about it |
+|---|---:|---:|---:|---:|
+| LFM3 1.7B | 3,874 tokens | 379 ms | 69 ms | 107 ms |
+| Qwen3 4B | 3,791 tokens | 1,125 ms | 201 ms | 218 ms |
+| Gemma 3 4B | 4,190 tokens | 878 ms | 98 ms | 102 ms |
+
+The times are to the first token, one run each. The reply is the same, token for token, as with the
+cache still in memory (`examples/disk.rs`). A new text is not read any faster.
+
+**The files contain the text of your prompts, unencrypted.** They take up to 4 GB in all, and the
+ones not used for longest are deleted first. Delete the folder to remove them. `--no-disk` turns
+this off in the command line tool and the server; the app has no switch for it yet.
+
 ## Limits
 
 - KVLM runs one model, LFM3 1.7B, in one 4-bit format.

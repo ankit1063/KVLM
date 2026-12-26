@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let text = std::fs::read_to_string(&a[2])?;
     let mut e = Engine::load(
-        &EngineOptions { model: a[0].clone().into(), draft: Some(a[1].clone().into()), device: None, kv: KvPrecision::Q8 },
+        &EngineOptions { model: a[0].clone().into(), draft: Some(a[1].clone().into()), device: None, kv: KvPrecision::Q8, prompts: None },
         |_| {},
     )?;
     let code: String = include_str!("../src/sampler.rs").chars().take(3000).collect();

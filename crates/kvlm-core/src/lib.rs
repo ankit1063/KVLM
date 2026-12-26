@@ -12,6 +12,7 @@
 //! * [`chat`]      prompts in every family's own chat format, and `<think>` splitting
 //! * [`looped`]    tiny hand-written transformers that solve puzzles exactly
 //! * [`fetch`]     downloads LFM3 and its drafter
+//! * [`prompts`]   keeps the caches of long prompts on disk
 //! * [`library`]   finds the models on this computer, Ollama's included
 
 pub mod fetch;
@@ -22,6 +23,7 @@ pub mod gguf;
 pub mod gpu;
 pub mod library;
 pub mod looped;
+pub mod prompts;
 pub mod reference;
 pub mod sampler;
 pub mod tokenizer;

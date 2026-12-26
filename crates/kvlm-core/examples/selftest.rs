@@ -11,7 +11,7 @@ fn main() -> anyhow::Result<()> {
     let text = std::fs::read_to_string(&a[2])?;
     let load = |kv| {
         Engine::load(
-            &EngineOptions { model: a[0].clone().into(), draft: (a[1] != "-").then(|| a[1].clone().into()), device: a.get(3).map(|s| s.parse().unwrap()), kv },
+            &EngineOptions { model: a[0].clone().into(), draft: (a[1] != "-").then(|| a[1].clone().into()), device: a.get(3).map(|s| s.parse().unwrap()), kv, prompts: None },
             |_| {},
         )
     };

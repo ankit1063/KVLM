@@ -11,6 +11,7 @@ fn main() -> anyhow::Result<()> {
             draft: (a[1] != "-").then(|| a[1].clone().into()),
             device: a.get(7).map(|s| s.parse().unwrap()),
             kv: match arg(5) { "f16" => KvPrecision::F16, "q4" => KvPrecision::Q4, _ => KvPrecision::Q8 },
+            prompts: None,
         },
         |_| {},
     )?;

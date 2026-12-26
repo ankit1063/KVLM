@@ -2,6 +2,7 @@
 
 use crate::config::ModelConfig;
 use crate::gguf::Gguf;
+use crate::prompts::{Store, WORTHWHILE};
 use crate::gpu::{Gpu, GpuModel, KvPrecision, MAX_BATCH, MemoryUse, OUT_RING, Pass, SHORTEST_COPY_ALONE, StateHead};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::Tokenizer;
@@ -21,6 +22,8 @@ pub struct EngineOptions {
     /// Index from [`crate::gpu::list_devices`]; `None` picks the fastest GPU.
     pub device: Option<usize>,
     pub kv: KvPrecision,
+    /// Keep the caches of long prompts in this folder. See [`crate::prompts`].
+    pub prompts: Option<PathBuf>,
 }
 
 /// When to use the drafter.
@@ -117,6 +120,7 @@ pub struct Engine {
     written: usize,
     /// Prefix length covered by the saved rolling state.
     checkpoint: usize,
+    saved: Option<Store>,
     readbacks: Vec<wgpu::Buffer>,
     /// Observed seconds per plain step and per speculative round.
     cost_plain: f64,
@@ -137,6 +141,8 @@ impl Engine {
             cached: vec![],
             written: 0,
             checkpoint: 0,
+            // Without a usable folder the engine works as before.
+            saved: opt.prompts.as_ref().and_then(|dir| Store::open(dir, opt).ok()),
             readbacks: vec![],
             cost_plain: 0.0,
             cost_round: 0.0,
@@ -194,6 +200,24 @@ impl Engine {
         0
     }
 
+    /// Load the caches of a prompt on disk that starts like this one, if that saves enough.
+    fn load_saved(&mut self, prompt: &[u32]) {
+        let Some(store) = &mut self.saved else { return };
+        let common = self.cached.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let rolls = self.model.rolls();
+        let Some(f) = store.find(prompt, rolls, MAX_REWIND).filter(|f| f.at >= common + WORTHWHILE) else { return };
+        // Whatever happens, the old caches are gone.
+        self.cached.clear();
+        (self.written, self.checkpoint) = (0, 0);
+        let model = &self.model;
+        let loaded = store.load(&f, |n| model.export_sizes(n, f.early), |i, data| model.import(i, data, f.early));
+        if let Ok(mut tokens) = loaded {
+            tokens.truncate(if f.early { f.at } else { tokens.len() });
+            self.written = tokens.len();
+            self.cached = tokens;
+        }
+    }
+
     /// Generate a reply to `prompt`. `on_event` returns `false` to cancel.
     pub fn generate(
         &mut self,
@@ -216,12 +240,20 @@ impl Engine {
         self.model.write_seen(&seen);
 
         // --- prompt ---------------------------------------------------------------------
+        self.load_saved(prompt);
         let mut done = self.reuse_prefix(prompt);
         stats.cached_tokens = done;
+        let mut early = 0;
         self.cached.truncate(done);
         while done < prompt.len() {
             let batch = &prompt[done..(done + MAX_BATCH).min(prompt.len())];
             let last = done + batch.len() == prompt.len();
+            // Far enough from the end for another question, and only once.
+            let left = prompt.len() - done;
+            if self.saved.is_some() && self.model.rolls() && early == 0 && done >= WORTHWHILE && left <= 2 * MAX_BATCH && left > MAX_BATCH {
+                self.model.save_early();
+                early = done;
+            }
             self.model.write_state(
                 StateHead { past: done as u32, n: batch.len() as u32, penalty, ..Default::default() },
                 batch,
@@ -252,6 +284,13 @@ impl Engine {
             } else {
                 self.decode_sampled(first, &mut run, &mut sampler, &mut seen)?;
             }
+        }
+        if let Some(store) = &mut self.saved
+            && prompt.len() - run.stats.cached_tokens >= WORTHWHILE
+            && !store.has(prompt)
+        {
+            let parts = self.model.export(prompt.len(), early > 0)?;
+            store.save(prompt, early, parts);
         }
         // `cached` ends with the last token, which was emitted but never fed to the model.
         self.cached.pop();
