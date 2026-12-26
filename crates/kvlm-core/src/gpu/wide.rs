@@ -177,6 +177,7 @@ mod vulkan {
         pub const INSERT: u32 = 82;
         pub const NARROW: u32 = 113;
         pub const FLOAT_CONVERT: u32 = 115;
+        pub const ADD: u32 = 129;
         pub const MULTIPLY: u32 = 133;
         pub const SHIFT_RIGHT: u32 = 194;
         pub const LABEL: u32 = 248;
@@ -401,6 +402,7 @@ mod vulkan {
         let weights = matrix(half, tokens, span, zero);
         let value = matrix(half, span, width, one);
         let sums = matrix(single, tokens, width, two);
+        let half_sums = matrix(half, tokens, width, two);
         let ones_type = matrix(half, span, span, one);
         let [
             none,
@@ -410,6 +412,8 @@ mod vulkan {
             no_value,
             no_scores,
             no_sums,
+            no_half_scores,
+            no_half_sums,
             lowest,
             ones,
         ] = std::array::from_fn(|_| id());
@@ -425,6 +429,8 @@ mod vulkan {
             (value, no_value),
             (scores, no_scores),
             (sums, no_sums),
+            (half_scores, no_half_scores),
+            (half_sums, no_half_sums),
         ] {
             put(&mut types, op::CONSTANT_NULL, &[t, zeros]);
         }
@@ -520,7 +526,10 @@ mod vulkan {
                     );
 
                     let q = ins(op::LOAD, query, &[q]);
-                    let raw = ins(op::MULTIPLY_ADD, scores, &[q, k, no_scores]);
+                    // GeForce cards multiply half floats much faster if the sums are half floats too.
+                    // That is precise enough for one step; what adds up over steps has 32 bits.
+                    let raw = ins(op::MULTIPLY_ADD, half_scores, &[q, k, no_half_scores]);
+                    let raw = ins(op::FLOAT_CONVERT, scores, &[raw]);
                     let s = ins(op::PER_ELEMENT, scores, &[raw, score, token, position]);
                     let before = ins(op::LOAD, scores, &[peak]);
                     let here = ins(op::REDUCE, scores, &[s, ROW, highest]);
@@ -533,14 +542,18 @@ mod vulkan {
                     // A product with ones adds up every row.
                     let old = ins(op::LOAD, scores, &[sum]);
                     let less = ins(op::MULTIPLY, scores, &[old, fade]);
-                    let new = ins(op::MULTIPLY_ADD, scores, &[w, ones, less]);
+                    let new = ins(op::MULTIPLY_ADD, half_scores, &[w, ones, no_half_scores]);
+                    let new = ins(op::FLOAT_CONVERT, scores, &[new]);
+                    let new = ins(op::ADD, scores, &[new, less]);
                     let old = ins(op::LOAD, sums, &[mixed]);
                     let fade = ins(op::REDUCE, sums, &[fade, ROW, first]);
                     let less = ins(op::MULTIPLY, sums, &[old, fade]);
                     // Not any earlier: until then, the registers have other uses.
                     let from = ins(op::ACCESS_CHAIN, to_half, &[values, zero, at]);
                     let v = ins(op::LOAD_TENSOR, value, &[from, no_value, place, 0, 0]);
-                    let mix = ins(op::MULTIPLY_ADD, sums, &[w, v, less]);
+                    let mix = ins(op::MULTIPLY_ADD, half_sums, &[w, v, no_half_sums]);
+                    let mix = ins(op::FLOAT_CONVERT, sums, &[mix]);
+                    let mix = ins(op::ADD, sums, &[mix, less]);
                     put(&mut out, op::STORE, &[peak, now]);
                     put(&mut out, op::STORE, &[sum, new]);
                     put(&mut out, op::STORE, &[mixed, mix]);
