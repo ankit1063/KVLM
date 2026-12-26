@@ -4,7 +4,7 @@ use crate::{
     state::{App, Turn, stop_note},
     theme::{BODY, FIGURE, LABEL, TITLE, Theme},
 };
-use kvlm_core::looped::Puzzle;
+use kvlm_core::{chat::Thinks, looped::Puzzle};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, Collapsible, ControlSize, Markdown, ScrollBar, Switch, TextArea};
 
@@ -142,7 +142,13 @@ fn footer(i: usize, turn: &Turn, t: &Theme) -> El {
 }
 
 pub fn composer(s: &App, t: &Theme) -> El {
+    const THINK: &str = "Think before answering";
     let k = &t.kit;
+    let thinks = match s.thinks {
+        Thinks::Never => "",
+        Thinks::OnRequest => THINK,
+        Thinks::Always => "This model always thinks before answering",
+    };
     let action = if s.busy {
         Button::new("Stop").on_press(|s: &mut App| s.stop()).build(k).key("stop")
     } else {
@@ -176,16 +182,16 @@ pub fn composer(s: &App, t: &Theme) -> El {
                 row()
                     .gap(8.0)
                     .items_center()
-                    .child(
+                    .children((s.thinks == Thinks::OnRequest).then(|| {
                         Switch::new(s.thinking)
                             .key("thinking")
                             .hide_label()
                             .flat()
-                            .label("Think before answering")
+                            .label(THINK)
                             .on_toggle(|s: &mut App| s.thinking = !s.thinking)
-                            .build(k),
-                    )
-                    .child(text("Think before answering").font(LABEL).color(k.c.text_muted))
+                            .build(k)
+                    }))
+                    .child(text(thinks).font(LABEL).color(k.c.text_muted))
                     .child(row().grow(1.0))
                     .child(action),
             ),

@@ -2,11 +2,13 @@
 
 use crate::worker::{self, Command, Link, Update};
 use kvlm_core::{
-    GenParams, GenStats, KvPrecision, SamplingParams, Speculation, StopReason,
-    chat::{Message, Role, split_reply},
+    GenParams, GenStats, KvPrecision, Model, SamplingParams, Speculation, StopReason,
+    chat::{Message, Role, Thinks, split_reply},
     fetch,
+    library::{self, Facts},
 };
 use rune::{TextEdit, Waker};
+use rune_kit::SelectState;
 use std::{collections::VecDeque, time::Instant};
 
 /// Rounds kept for the strip in the engine panel.
@@ -58,7 +60,14 @@ impl Turn {
 pub struct App {
     pub link: Option<Link>,
     pub stage: Stage,
+    /// The models to choose from. Empty until the disk has been searched.
+    pub models: Vec<(Model, Facts)>,
+    /// The loaded model, or the one being loaded.
+    pub model: Option<Model>,
+    pub picker: SelectState,
     pub device: String,
+    arch: String,
+    pub thinks: Thinks,
     pub drafter: bool,
     pub turns: Vec<Turn>,
     pub draft: TextEdit,
@@ -81,15 +90,19 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let dir = fetch::models_dir();
-        let stage =
-            if fetch::TARGET.present(&dir) { Stage::Loading(0.0) } else { Stage::NeedsModel { error: None } };
+        let model = library::default_model();
+        let stage = if model.is_some() { Stage::Loading(0.0) } else { Stage::NeedsModel { error: None } };
         let mut draft = TextEdit::new("");
         draft.focused = true;
         Self {
             link: None,
             stage,
+            models: vec![],
+            model,
+            picker: SelectState::default(),
             device: String::new(),
+            arch: String::new(),
+            thinks: Thinks::OnRequest,
             drafter: false,
             turns: vec![],
             draft,
@@ -114,10 +127,10 @@ impl App {
             return;
         }
         let link = worker::spawn(wake);
-        if matches!(self.stage, Stage::Loading(_)) {
-            link.send(Command::Load(self.kv));
-        }
         self.link = Some(link);
+        if matches!(self.stage, Stage::Loading(_)) {
+            self.load();
+        }
     }
 
     fn send(&self, c: Command) {
@@ -137,13 +150,28 @@ impl App {
         self.send(Command::Download);
     }
 
-    pub fn reload(&mut self, kv: KvPrecision) {
-        if self.busy {
-            return;
+    fn load(&mut self) {
+        if let Some(m) = self.model.clone() {
+            self.stage = Stage::Loading(0.0);
+            self.send(Command::Load(m, self.kv));
         }
-        self.kv = kv;
-        self.stage = Stage::Loading(0.0);
-        self.send(Command::Load(kv));
+    }
+
+    pub fn reload(&mut self, kv: KvPrecision) {
+        if !self.busy {
+            self.kv = kv;
+            self.load();
+        }
+    }
+
+    /// Switch to another model. The conversation stays, and the new model reads it.
+    pub fn pick(&mut self, name: &str) {
+        let Some((m, _)) = self.models.iter().find(|(m, _)| m.name == name) else { return };
+        let same = self.ready() && self.model.as_ref() == Some(m);
+        if !self.busy && !same {
+            self.model = Some(m.clone());
+            self.load();
+        }
     }
 
     pub fn stop(&mut self) {
@@ -179,10 +207,15 @@ impl App {
             messages.push(Message::new(Role::Assistant, t.parts().1.unwrap_or_default().trim_end()));
         }
         messages.push(Message::new(Role::User, text.as_str()));
+        let thinking = match self.thinks {
+            Thinks::Never => false,
+            Thinks::OnRequest => self.thinking,
+            Thinks::Always => true,
+        };
         self.turns.push(Turn {
             user: text,
             raw: String::new(),
-            thinking: self.thinking,
+            thinking,
             thought_tokens: 0,
             thought_seconds: 0.0,
             show_thoughts: None,
@@ -199,10 +232,10 @@ impl App {
             SamplingParams::greedy()
         } else {
             let seed = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos() as u64);
-            SamplingParams { temperature: self.temperature, seed, ..SamplingParams::default() }
+            SamplingParams { temperature: self.temperature, seed, ..SamplingParams::recommended(&self.arch, thinking) }
         };
         let params = GenParams { sampling, speculation: self.speculation, ..GenParams::default() };
-        self.send(Command::Generate { messages, thinking: self.thinking, solvers: self.solvers, params });
+        self.send(Command::Generate { messages, thinking, solvers: self.solvers, params });
     }
 
     // ---- engine updates ------------------------------------------------------------------
@@ -223,12 +256,17 @@ impl App {
             }
             Update::DownloadFailed(e) => self.stage = Stage::NeedsModel { error: Some(e) },
             Update::Downloaded => {
-                self.stage = Stage::Loading(0.0);
-                self.send(Command::Load(self.kv));
+                self.model = library::default_model();
+                self.load();
             }
+            Update::Models(m) => self.models = m,
             Update::Loading(p) => self.stage = Stage::Loading(p),
-            Update::Ready { device, drafter, memory } => {
+            Update::Ready { device, arch, thinks, drafter, memory } => {
+                if arch != self.arch {
+                    self.temperature = SamplingParams::recommended(&arch, thinks != Thinks::Never).temperature;
+                }
                 (self.device, self.drafter, self.stage) = (device, drafter, Stage::Ready);
+                (self.arch, self.thinks) = (arch, thinks);
                 self.stats.memory = memory;
             }
             Update::LoadFailed(e) => {

@@ -1,4 +1,4 @@
-//! First start: getting the model onto the computer.
+//! Getting a model onto the computer, and choosing between those that are there.
 
 use crate::{
     state::{App, Stage},
@@ -6,13 +6,35 @@ use crate::{
 };
 use kvlm_core::fetch::{DRAFT, LICENSE_URL, TARGET, models_dir};
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Progress};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Progress, Select, SelectOption};
 
 fn gb(bytes: u64) -> String {
     format!("{:.2} GB", bytes as f64 / 1e9)
 }
 
-pub fn view(s: &App, t: &Theme) -> El {
+/// The menu of models. Ollama's are among them.
+pub fn picker(s: &App, t: &Theme, layer: &mut Vec<El>) -> El {
+    let mut options: Vec<SelectOption> = s
+        .models
+        .iter()
+        .map(|(m, f)| SelectOption::new(&m.name, &m.name).detail(format!("{}, {}", f.size(), gb(m.bytes))))
+        .collect();
+    let current = s.model.as_ref().map(|m| m.name.as_str());
+    // Until the list arrives, there is the model itself.
+    if let Some(c) = current.filter(|c| options.iter().all(|o| o.id() != *c)) {
+        options.push(SelectOption::new(c, c));
+    }
+    Select::options("model", &options)
+        .label("Model")
+        .placeholder("Choose a model")
+        .current(current)
+        .disabled(s.busy || matches!(s.stage, Stage::Loading(_)))
+        .open_state(&s.picker, |s: &mut App| &mut s.picker)
+        .on_choose(|s: &mut App, name, _| s.pick(name))
+        .build(&t.kit, layer)
+}
+
+pub fn view(s: &App, t: &Theme, layer: &mut Vec<El>) -> El {
     let k = &t.kit;
     let body = |s: &str| text(s).font(BODY).color(k.c.text_muted).wrap();
     let column = col().w(460.0).gap(16.0);
@@ -59,6 +81,13 @@ pub fn view(s: &App, t: &Theme) -> El {
             .child(
                 text("The licence allows free use, with a revenue limit for companies.").font(LABEL).color(k.c.text_muted).wrap(),
             )
+            .children((!s.models.is_empty()).then(|| {
+                row()
+                    .gap(4.0)
+                    .items_center()
+                    .child(text("Or use one that is already on this computer:").font(LABEL).color(k.c.text_muted))
+                    .child(picker(s, t, layer))
+            }))
         }
         Stage::Downloading { done, total, per_second } => {
             let left = (total - done) as f64 / per_second.max(1.0);
@@ -84,10 +113,22 @@ pub fn view(s: &App, t: &Theme) -> El {
         Stage::Broken(e) => column
             .child(text("The model could not be loaded").font(TITLE).color(k.c.text_base))
             .child(body(e))
-            .child(body("KVLM needs a GPU with a current driver and about 2 GB of free graphics memory. Close other GPU programs and try again."))
-            .child(row().child(
-                Button::new("Try again").variant(ButtonVariant::Submit).on_press(|s: &mut App| s.reload(s.kv)).build(k),
-            )),
+            .child(body(
+                "KVLM needs a GPU with a current driver, and a little more free graphics memory than the model's size. \
+                 Close other GPU programs and try again, or choose a smaller model.",
+            ))
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        Button::new("Try again")
+                            .variant(ButtonVariant::Submit)
+                            .on_press(|s: &mut App| s.reload(s.kv))
+                            .build(k),
+                    )
+                    .child(picker(s, t, layer)),
+            ),
         _ => column,
     };
     col().w_full().h_full().center().child(column)

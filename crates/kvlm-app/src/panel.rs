@@ -73,7 +73,7 @@ fn rounds(s: &App, t: &Theme) -> El {
     } else if s.drafter {
         "A small model drafts 15 tokens at a time. The large model checks them all in one pass and keeps the ones it agrees with.".into()
     } else {
-        "The drafter is not installed, so tokens arrive one at a time.".into()
+        "This model has no drafter. When text repeats, KVLM copies up to 15 tokens from earlier and the model checks them.".into()
     };
     section("Rounds", t)
         .child(strip)

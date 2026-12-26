@@ -1,10 +1,11 @@
 //! The engine lives on its own thread. The UI sends [`Command`]s and drains [`Update`]s.
 
 use kvlm_core::{
-    Engine, EngineOptions, Event, GenParams, GenStats, KvPrecision, StopReason,
-    chat::{Message, build_prompt},
+    Engine, EngineOptions, Event, GenParams, GenStats, KvPrecision, Model, StopReason,
+    chat::{Message, Thinks, build_prompt},
     fetch,
     gpu::MemoryUse,
+    library::{self, Facts},
     looped::{Puzzle, Solution},
     tokenizer::StreamDecoder,
 };
@@ -20,18 +21,20 @@ use std::{
 
 pub enum Command {
     Download,
-    Load(KvPrecision),
+    Load(Model, KvPrecision),
     /// `solvers` lets a looped network answer when the last message is a puzzle.
     Generate { messages: Vec<Message>, thinking: bool, solvers: bool, params: GenParams },
     Reset,
 }
 
 pub enum Update {
+    /// The models on this computer that KVLM can run.
+    Models(Vec<(Model, Facts)>),
     Downloading { done: u64, total: u64, per_second: f64 },
     DownloadFailed(String),
     Downloaded,
     Loading(f32),
-    Ready { device: String, drafter: bool, memory: MemoryUse },
+    Ready { device: String, arch: String, thinks: Thinks, drafter: bool, memory: MemoryUse },
     LoadFailed(String),
     /// A looped network is working on the message.
     Solving,
@@ -64,6 +67,7 @@ pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Link {
     let (outbox, updates) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
+    look_for_models(outbox.clone(), wake.clone());
     std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
@@ -88,6 +92,17 @@ pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Link {
     Link { commands, updates, cancel }
 }
 
+/// Reading the heads of all model files takes a second, so it does not hold up the engine.
+fn look_for_models(outbox: Sender<Update>, wake: Arc<dyn Fn() + Send + Sync>) {
+    let look = move || {
+        let known = library::list().into_iter().filter_map(|m| m.facts().ok().map(|f| (m, f))).collect();
+        let _ = outbox.send(Update::Models(known));
+        wake();
+    };
+    // Without the list, the app still runs the model it has.
+    let _ = std::thread::Builder::new().name("models".into()).spawn(look);
+}
+
 fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, send: &dyn Fn(Update)) {
     let dir = fetch::models_dir();
     match c {
@@ -108,15 +123,20 @@ fn run(c: Command, engine: &mut Option<Engine>, stop: &AtomicBool, send: &dyn Fn
                 Err(e) => Update::DownloadFailed(format!("{e:#}")),
             });
         }
-        Command::Load(kv) => {
+        Command::Load(model, kv) => {
             // Free the old model first: both may not fit in GPU memory together.
             *engine = None;
-            let draft = fetch::DRAFT.present(&dir).then(|| dir.join(fetch::DRAFT.name));
-            let opt = EngineOptions { model: dir.join(fetch::TARGET.name), draft, device: None, kv };
+            let opt = EngineOptions { model: model.path, draft: model.draft, device: None, kv };
             match Engine::load(&opt, |p| send(Update::Loading(p))) {
                 Ok(e) => {
                     let info = &e.gpu().info;
-                    send(Update::Ready { device: format!("{} ({})", info.name, info.backend), drafter: e.has_draft(), memory: e.gpu().memory() });
+                    send(Update::Ready {
+                        device: format!("{} ({})", info.name, info.backend),
+                        arch: e.config().arch.clone(),
+                        thinks: e.tokenizer.thinks(),
+                        drafter: e.has_draft(),
+                        memory: e.gpu().memory(),
+                    });
                     *engine = Some(e);
                 }
                 Err(e) => send(Update::LoadFailed(format!("{e:#}"))),

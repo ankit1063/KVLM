@@ -10,6 +10,7 @@ mod state;
 mod theme;
 mod worker;
 
+use kvlm_core::library;
 use rune::{AppSpec, Cx, El, col, row};
 use rune_kit::{Button, ButtonVariant};
 use state::{App, Stage};
@@ -20,24 +21,27 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = &t.kit;
     let page = col().w_full().h_full().fill(k.c.page);
     let setting_up = matches!(s.stage, Stage::NeedsModel { .. } | Stage::Downloading { .. } | Stage::Broken(_));
+    // Menus open above everything else.
+    let mut layer = vec![];
     if setting_up {
-        return page.child(setup::view(s, &t));
+        let content = setup::view(s, &t, &mut layer);
+        return rune_kit::root(page.child(content), layer);
     }
     let left = col()
         .grow(1.0)
         .h_full()
         .min_w(0.0)
-        .child(header(s, &t))
+        .child(header(s, &t, &mut layer))
         .child(chat::transcript(s, &t))
         .child(chat::composer(s, &t));
-    page.child(row().grow(1.0).min_h(0.0).child(left).child(panel::view(s, &t)))
+    rune_kit::root(page.child(row().grow(1.0).min_h(0.0).child(left).child(panel::view(s, &t))), layer)
 }
 
-fn header(s: &App, t: &Theme) -> El {
+fn header(s: &App, t: &Theme, layer: &mut Vec<El>) -> El {
     let k = &t.kit;
     let status = match s.stage {
-        Stage::Loading(p) => format!("Loading the model, {:.0}%", p * 100.0),
-        _ => format!("LFM3 1.7B on {}", s.device),
+        Stage::Loading(p) => format!("Loading, {:.0}%", p * 100.0),
+        _ => format!("on {}", s.device),
     };
     row()
         .h(52.0)
@@ -45,6 +49,7 @@ fn header(s: &App, t: &Theme) -> El {
         .gap(12.0)
         .items_center()
         .child(rune::text("KVLM").font(HEADING).color(k.c.text_base))
+        .child(setup::picker(s, t, layer))
         .child(rune::text(status).key("status").font(LABEL).color(k.c.text_muted).truncate().grow(1.0))
         .child(
             Button::new("New chat")
@@ -90,11 +95,17 @@ mod scenes {
             chat(s, usize::MAX)
         }),
         ("thinking", |s| chat(s, 40)),
+        ("other-model", |s| {
+            // The first one after LFM3, with the list open.
+            s.model = library::list().into_iter().find(|m| m.name != library::DEFAULT && m.facts().is_ok());
+            chat(s, usize::MAX);
+            s.picker = rune_kit::SelectState::with_open(true);
+        }),
     ];
 
     fn ready(s: &mut App) {
         s.start(Arc::new(|| {}));
-        while !s.ready() && !matches!(s.stage, Stage::Broken(_)) {
+        while (!s.ready() || s.models.is_empty()) && !matches!(s.stage, Stage::Broken(_)) {
             s.poll();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
